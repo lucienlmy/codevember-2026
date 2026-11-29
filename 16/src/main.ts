@@ -6,8 +6,9 @@ import { TexturePass } from 'three/addons/postprocessing/TexturePass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import Stats from 'three/addons/libs/stats.module.js';
 import { shellVertex, shellFragment, mossLighting } from './shaders';
-import { World, groundHeight, baseHeight, mossAt, puddleAt, type WorldHooks } from './world';
+import { World, groundHeight, land, mossAt, puddleAt, type WorldHooks } from './world';
 import { Puddles } from './puddles';
 import { Props } from './props';
 import { Ferns } from './ferns';
@@ -21,7 +22,6 @@ import { Dust } from './dust';
 import { Floor } from './floor';
 import { Boulders } from './boulders';
 import { Foliage } from './foliage';
-import { Slingshot } from './slingshot';
 import { Forest } from './forest';
 import { soundboard } from './soundboard';
 import { reference } from './reference';
@@ -32,22 +32,26 @@ import { Fungarium, type Species } from './fungarium';
 import { Pouch } from './pouch';
 import { Sound } from './sound';
 import { Ants } from './ants';
+import { Squirrels, runSquirrelDebug } from './squirrels';
+import { Annotations } from './annotations';
+import { Minimap } from './minimap';
 import { mulberry32 } from './noise';
+import { COARSE } from './perf';
 
 // ?clean: the scene alone, no furniture (docs/DESIGN.md)
 const params = new URLSearchParams(location.search);
 if (params.has('clean')) document.body.classList.add('clean');
 
-const coarse = matchMedia('(pointer: coarse)').matches;
-const SHELLS = coarse ? 8 : 10; // the fronds carry the top; fewer layers is the biggest saving there is
+const coarse = COARSE;
+const SHELLS = coarse ? 6 : 10; // the fronds carry the top; 6 layers keeps lush velvet while saving 40% overdraw on phones
 const BG = new THREE.Color(0x14100a);
 
 const canvas = document.querySelector<HTMLCanvasElement>('#c')!;
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
-// 1 by default: the shells are layers of overdraw with discard, every pixel counts, and the lens softens
-// most of the frame anyway. ?dpr=1.5 or 2 for sharper stills.
-const DPR = Number(params.get('dpr')) || 1;
-renderer.setPixelRatio(Math.min(devicePixelRatio, DPR));
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+// 1 on desktop; 0.85 starting (adaptive 0.75..0.95) on phones — ~20% fewer fragments than 0.95 while staying crisp. ?dpr= overrides.
+const fixedDpr = Number(params.get('dpr')) || 0;
+let curDpr = fixedDpr || (coarse ? 0.85 : 1);
+renderer.setPixelRatio(Math.min(devicePixelRatio, curDpr));
 renderer.setClearColor(BG);
 
 const scene = new THREE.Scene();
@@ -75,7 +79,7 @@ const MORNING = THREE.MathUtils.smoothstep(SUN_UP, THREE.MathUtils.degToRad(9), 
 const shellMat = new THREE.ShaderMaterial({
   vertexShader: shellVertex,
   fragmentShader: shellFragment,
-  defines: { SHELLS },
+  defines: coarse ? { SHELLS, MOBILE_FAST: 1 } : { SHELLS },
   uniforms: {
     uHeight: { value: 0 },
     uBulge: { value: 0 },
@@ -103,7 +107,17 @@ const shellMat = new THREE.ShaderMaterial({
   },
 });
 const SHARED_UNIFORMS = ['uCavityAO', 'uLightDir', 'uLightDirC', 'uRimDir', 'uRim', 'uHemi', 'uTone', 'uExposure', 'toneMappingExposure', 'uShadowMap', 'uShadowMatrix', 'uShadowOn', 'uDepthOnly', 'uShadowFloor', 'uTime', 'uCanopyMap', 'uCanopyBox', 'uCanopyAmt', 'uWalker', 'uWalkDir'];
-const share = (m: THREE.ShaderMaterial) => { for (const k of SHARED_UNIFORMS) m.uniforms[k] = shellMat.uniforms[k]; };
+const share = (m: THREE.ShaderMaterial) => {
+  for (const k of SHARED_UNIFORMS) m.uniforms[k] = shellMat.uniforms[k];
+  if (coarse) m.defines = { ...(m.defines ?? {}), MOBILE_FAST: 1 };
+};
+
+// ?debug=squirrel: isolated closeup turntable of the red squirrel on its own (drag to orbit, scroll to zoom)
+if (params.get('debug') === 'squirrel') {
+  const s = new Sound(camera);
+  runSquirrelDebug(renderer, canvas, share, lightDir, () => s.chatter(new THREE.Vector3(0, 0.12, 0), 1.3));
+  await new Promise(() => {}); // keep isolated debug viewer running without booting the forest
+}
 
 // ---- moss size: day 05's numbers at 175 %
 const BASE = { height: 0.012, bulge: 0.035, len: 0.032, star: 0.038, lichen: 0.07, width: 0.0042 };
@@ -157,9 +171,6 @@ fxScene.add(dust.mesh);
 // and glowing motes, fewer and bigger, rising in the light (the splash's gold orbs)
 const motes = new Dust(share, { motes: true, count: coarse ? 60 : 140, box: new THREE.Vector3(9, 2.4, 9) });
 fxScene.add(motes.mesh);
-// the slingshot in hand, drawn over the finished picture
-const sling = new Slingshot();
-let slingKind = '';
 // where a cluster stands: its foot down in the moss, stems coming up through it
 const fungusFoot = (x: number, z: number) => { const g = groundHeight(x, z); return g + 0.03 * mossAt(x, g, z); };
 
@@ -227,9 +238,16 @@ shellMat.uniforms.uCanopyBox.value = foliage.canopyBox;
 // wood ants on trails from a nest in the moss up the trunks
 const ants = new Ants(share, camera);
 scene.add(ants.mesh);
+// shy Eurasian red squirrels foraging on the moss hills and spiralling up spruce trunks
+const squirrels = new Squirrels(share, {
+  chatter: (p, alarm) => sound.chatter(p, alarm),
+  trail: (p) => spores.trail(p),
+});
+scene.add(squirrels.root);
 
-// the floor beyond the chunks: a big plane a hair under the moss, following the swells, recentred as you go
-const farGeo = new THREE.PlaneGeometry(60, 60, 90, 90);
+// the floor beyond the chunks: a big plane under the moss following the hills, recentred as you go
+const farSegs = coarse ? 64 : 110;
+const farGeo = new THREE.PlaneGeometry(60, 60, farSegs, farSegs);
 farGeo.rotateX(-Math.PI / 2);
 const farBase = Float32Array.from((farGeo.attributes.position as THREE.BufferAttribute).array as Float32Array);
 const farFloor = new THREE.Mesh(farGeo, farMat);
@@ -242,8 +260,12 @@ function placeFarFloor(px: number, pz: number) {
   farCentre.set(sx, sz);
   const p = farGeo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < p.count; i++) {
-    const x = farBase[i * 3] + sx, z = farBase[i * 3 + 2] + sz;
-    p.setXYZ(i, x, baseHeight(x, z) - 0.03, z); // not the hills at the trunks: on this coarse grid they were tents through the trunks' feet
+    const lx = farBase[i * 3], lz = farBase[i * 3 + 2];
+    const x = lx + sx, z = lz + sz;
+    // follow smooth land() (never aliasing the fine moss hummocks on this coarse grid) and dip deeper
+    // underneath the near chunk radius so coarse chords across concave hill valleys never poke through
+    const nearDrop = 0.24 * (1 - THREE.MathUtils.smoothstep(Math.hypot(lx, lz), 4.5, 7.5));
+    p.setXYZ(i, x, land(x, z) - 0.06 - nearDrop, z);
   }
   p.needsUpdate = true;
   farGeo.computeVertexNormals();
@@ -253,7 +275,7 @@ function placeFarFloor(px: number, pz: number) {
 // stalks, which are too small to matter in it and most of its cost.
 // (2048, as shaders.ts's penumbra reckons: at 4096 the 6 m patch was 1.5 mm a texel, and each re-render as you
 // crawled shaded 17 million pixels with the full materials, a third of a second, every quarter second)
-const SHADOW_SIZE = 2048;
+const SHADOW_SIZE = coarse ? 1024 : 2048;
 const shadowRT = new THREE.WebGLRenderTarget(SHADOW_SIZE, SHADOW_SIZE, {
   depthTexture: new THREE.DepthTexture(SHADOW_SIZE, SHADOW_SIZE, THREE.UnsignedIntType),
 });
@@ -261,7 +283,7 @@ const lightCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 40);
 const shadowCentre = new THREE.Vector3(Infinity, 0, 0);
 let lastShadow = 0;
 function renderShadow(centre: THREE.Vector3) {
-  const radius = 3;
+  const radius = coarse ? 3.5 : 3;
   // snap to whole shadow texels so the shadows do not crawl as the map follows you
   const texel = (radius * 2) / SHADOW_SIZE;
   lightCam.left = -radius; lightCam.right = radius; lightCam.top = radius; lightCam.bottom = -radius;
@@ -286,6 +308,7 @@ function renderShadow(centre: THREE.Vector3) {
   boulders.forShadow(true);
   foliage.forShadow(true);
   floorBits.forShadow(true);
+  squirrels.forShadow(true);
   farFloor.visible = false;
   ants.mesh.visible = false; // too small to cast anything worth the map
   const puddlesVis = puddles.root.visible;
@@ -299,6 +322,7 @@ function renderShadow(centre: THREE.Vector3) {
   boulders.forShadow(false);
   foliage.forShadow(false);
   floorBits.forShadow(false);
+  squirrels.forShadow(false);
   farFloor.visible = true;
   ants.mesh.visible = true;
   puddles.root.visible = puddlesVis;
@@ -313,7 +337,7 @@ function renderShadow(centre: THREE.Vector3) {
 // lens (DOF, grade), sRGB out
 const beautyRT = new THREE.WebGLRenderTarget(1, 1, {
   type: THREE.HalfFloatType,
-  samples: 4,
+  samples: coarse ? 0 : 4, // phones skip 4x HalfFloat MSAA resolve (4x tile bandwidth saving)
   depthTexture: new THREE.DepthTexture(1, 1),
 });
 const composer = new EffectComposer(renderer);
@@ -362,15 +386,30 @@ const lensMat = makeLensPass(coarse);
 lensMat.uniforms.uAperture.value = 0.22; // macro: a thin slice in focus, but the moss right in front still reads
 const lens = new ShaderPass(lensMat);
 composer.addPass(lens); // the last: it writes the screen in sRGB itself (no OutputPass)
+// Mobile streamlined pipeline: beautyRT -> single postRT (atmos + fxScene) -> screen (fast 12-tap macro DOF + grade)
+// Eliminates EffectComposer ping-pong targets, TexturePass, aoPass, and 4x MSAA while preserving soft macro DOF + fog + rays.
+const postRT = coarse ? new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }) : null;
+const quadGeo = new THREE.PlaneGeometry(2, 2);
+const atmosQuad = new THREE.Mesh(quadGeo, atmosMat);
+const lensQuad = new THREE.Mesh(quadGeo, lensMat);
+const atmosCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+if (coarse && postRT) {
+  atmosMat.uniforms.tDiffuse.value = beautyRT.texture;
+  lensMat.uniforms.tDiffuse.value = postRT.texture;
+}
 
 function resize() {
+  renderer.setPixelRatio(Math.min(devicePixelRatio, curDpr));
   renderer.setSize(innerWidth, innerHeight);
-  composer.setPixelRatio(renderer.getPixelRatio());
-  composer.setSize(innerWidth, innerHeight);
+  if (!coarse) {
+    composer.setPixelRatio(renderer.getPixelRatio());
+    composer.setSize(innerWidth, innerHeight);
+  }
   const px = renderer.getDrawingBufferSize(new THREE.Vector2());
   beautyRT.setSize(px.x, px.y);
+  postRT?.setSize(px.x, px.y);
   lensMat.uniforms.uRes.value.copy(px);
-  lensMat.uniforms.uMaxBlur.value = 10 * renderer.getPixelRatio() * Math.max(1, innerWidth / 1400);
+  lensMat.uniforms.uMaxBlur.value = (coarse ? 7.5 : 10) * renderer.getPixelRatio() * Math.max(1, innerWidth / 1400);
   camera.aspect = innerWidth / innerHeight;
   // a portrait phone sees as much to the sides: widen the lens
   camera.fov = camera.aspect < 1 ? 58 : 40;
@@ -378,7 +417,6 @@ function resize() {
   spores.setSize(px.x, px.y, camera.fov);
   dust.setSize(px.x, px.y, camera.fov);
   motes.setSize(px.x, px.y, camera.fov);
-  sling.setSize(px.x, px.y, camera.fov, camera.aspect);
   (dewMaterial as THREE.ShaderMaterial).uniforms.uPx.value = px.y / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
 }
 addEventListener('resize', resize);
@@ -475,50 +513,85 @@ const toggleMute = () => { sound.mute(!sound.muted); showMute(); };
 muteButton.addEventListener('click', toggleMute);
 addEventListener('keydown', (e) => { if (e.code === 'KeyM' && !e.repeat) toggleMute(); });
 showMute();
-const gyroButton = document.querySelector<HTMLButtonElement>('.gyro')!;
-if (coarse) document.body.classList.add('touch');
-let gyroOn = false;
-let gyroLast: { yaw: number; pitch: number } | null = null;
-// The phone's orientation as a quaternion (as three's old DeviceOrientationControls did), then the way its back
-// camera points, and the heading and tilt of that. Read straight off the angles instead, the compass heading
-// swung back and forth when the phone was held upright (gimbal lock), turning the view to and fro by itself.
-const gyroEuler = new THREE.Euler(), gyroQ = new THREE.Quaternion(), gyroTurn = new THREE.Quaternion();
-const GYRO_BACK = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5)); // the camera looks out of the back, not the top
-const gyroF = new THREE.Vector3();
-function onTilt(e: DeviceOrientationEvent) {
-  if (e.alpha === null || e.beta === null || e.gamma === null) return;
-  const D = THREE.MathUtils.DEG2RAD;
-  gyroEuler.set(e.beta * D, e.alpha * D, -e.gamma * D, 'YXZ');
-  gyroQ.setFromEuler(gyroEuler).multiply(GYRO_BACK);
-  gyroQ.multiply(gyroTurn.setFromAxisAngle(new THREE.Vector3(0, 0, 1), -(screen.orientation?.angle ?? 0) * D));
-  gyroF.set(0, 0, -1).applyQuaternion(gyroQ);
-  const pitch = Math.asin(THREE.MathUtils.clamp(gyroF.y, -1, 1));
-  const yaw = Math.atan2(-gyroF.x, -gyroF.z); // as look.yaw: forward is (-sin, -cos)
-  if (gyroLast) {
-    let dYaw = yaw - gyroLast.yaw;
-    if (dYaw > Math.PI) dYaw -= Math.PI * 2;
-    if (dYaw < -Math.PI) dYaw += Math.PI * 2;
-    // looking near straight up or down the heading is undefined: let it go there
-    if (Math.abs(pitch) < 1.35) look.tYaw += dYaw;
-    look.tPitch = clampPitch(look.tPitch + (pitch - gyroLast.pitch));
-  }
-  gyroLast = { yaw, pitch };
-}
-gyroButton.addEventListener('click', async () => {
-  if (gyroOn) {
-    removeEventListener('deviceorientation', onTilt);
-    gyroOn = false;
-  } else {
-    const ask = (DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> }).requestPermission;
-    if (ask) {
-      try { if ((await ask()) !== 'granted') return; } catch { return; }
+
+// botanical field-scanner annotations overlay (reticle toggle top right, or I, or ?scan)
+const annotations = new Annotations({ fungi, floor: floorBits, ferns, trees, oaks, boulders, puddles, squirrels, ants }, params.has('scan'));
+const minimap = new Minimap({
+  fungi, trees, oaks, boulders, puddles, squirrels,
+  onTeleport: (wx, wz) => {
+    const [tx, tz] = trees.collide(wx, wz, 0.08);
+    const [ox, oz] = oaks.collide(tx, tz, 0.08);
+    let [cx, cz] = boulders.collide(ox, oz, 0.08);
+    for (const c of ferns.crowns) {
+      const dx = cx - c.x, dz = cz - c.z, d = Math.hypot(dx, dz), min = 0.08;
+      if (d < min && d > 1e-6) { cx = c.x + (dx / d) * min; cz = c.z + (dz / d) * min; }
     }
-    gyroLast = null;
-    addEventListener('deviceorientation', onTilt);
-    gyroOn = true;
-  }
-  gyroButton.classList.toggle('on', gyroOn);
-  gyroButton.setAttribute('aria-pressed', String(gyroOn));
+    me.climb = null;
+    me.hop = 0; me.vy = 0; me.speed = 0; me.side = 0;
+    me.x = cx; me.z = cz;
+    const g = groundHeight(cx, cz);
+    const pd = puddleAt(cx, cz);
+    const surf = Math.max(g + 0.055 * mossAt(cx, g, cz), pd && pd.u < 1 ? pd.puddle.y : -Infinity);
+    me.y = surf + 0.11;
+    me.dipV = -0.14;
+    shadowCentre.set(Infinity, 0, 0);
+    const wet = !pd ? 0 : pd.u < 1.0 ? 1 : 1 - THREE.MathUtils.smoothstep(pd.u, 1.0, 1.15);
+    forest.step(1.1, me.crouch, true, wet);
+    if (wet > 0.4) puddles.splash(cx, cz, clock.elapsedTime, 1.0);
+  },
+});
+const scanButton = document.querySelector<HTMLButtonElement>('.scan')!;
+const showScan = () => { scanButton.classList.toggle('on', annotations.enabled); scanButton.setAttribute('aria-pressed', String(annotations.enabled)); };
+const toggleScan = () => { annotations.toggle(); showScan(); };
+scanButton.addEventListener('click', () => { toggleScan(); scanButton.blur(); });
+addEventListener('keydown', (e) => { if (e.code === 'KeyI' && !e.repeat && !fungarium.isOpen) toggleScan(); });
+showScan();
+const touch = params.has('touch') || coarse;
+if (touch) document.body.classList.add('touch');
+
+// frosted controls modal + ? help button (auto-opens at start on phones; opened via ? on desktop with full shortcut list)
+const helpButton = document.querySelector<HTMLButtonElement>('.help')!;
+const veil = document.querySelector<HTMLElement>('.veil')!;
+let helpOpen = false;
+const icon = (w: number, h: number, box: string, body: string) =>
+  `<svg width="${w}" height="${h}" viewBox="${box}" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const headphones =
+  '<svg width="64" height="64" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 13.6V11.6a7.5 7.5 0 0 1 15 0v2" fill="none" stroke="currentColor" stroke-width="0.8" stroke-linecap="round"/><g fill="currentColor"><rect x="3" y="13.2" width="3.1" height="6.6" rx="1.55"/><rect x="5.2" y="12.4" width="2.7" height="8.6" rx="1.35"/><rect x="17.9" y="13.2" width="3.1" height="6.6" rx="1.55"/><rect x="16.1" y="12.4" width="2.7" height="8.6" rx="1.35"/></g></svg>';
+const controlsList = touch
+  ? `<li>${icon(28, 20, '0 0 28 20', '<circle cx="14" cy="10" r="3" fill="currentColor" stroke="none" /><path d="M4.5 6.5 1 10l3.5 3.5M23.5 6.5 27 10l-3.5 3.5" />')}Drag to look</li>
+     <li>${icon(28, 20, '0 0 28 20', '<circle cx="14" cy="10" r="3.5" fill="currentColor" stroke="none" /><circle cx="14" cy="10" r="8" />')}Hold to walk &amp; steer</li>
+     <li>${icon(28, 20, '0 0 28 20', '<circle cx="14" cy="6" r="3.5" fill="currentColor" stroke="none" /><path d="M9.5 13.5 14 17.5l4.5-4" />')}Hold low to back away</li>
+     <li>${icon(28, 20, '0 0 28 20', '<circle cx="14" cy="10" r="3.5" fill="currentColor" stroke="none" /><path d="M14 2v2.5M14 15.5V18M6 10h2.5M19.5 10H22" />')}Tap to sow / fling</li>`
+  : `<li><i class="wasd"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></i><span>Walk &amp; turn</span></li>
+     <li><kbd>Shift</kbd>Run</li>
+     <li><kbd>Click / Hold</kbd>Sow &amp; fling</li>
+     <li><span class="range"><kbd class="sq">1</kbd><span class="dash">-</span><kbd class="sq">9</kbd></span>Pick species</li>
+     <li><kbd>Space</kbd>Jump</li>
+     <li><kbd>C</kbd>Crouch</li>
+     <li><kbd>F</kbd>Fungarium</li>
+     <li><kbd>I</kbd>Identify species</li>`;
+veil.innerHTML = `<div class="card">
+  <button class="card-close" type="button" aria-label="Close controls"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+  ${headphones}
+  <b>Headphones recommended</b><i lang="ja">ヘッドホン推奨</i>
+  <ul>${controlsList}</ul>
+  <em></em>
+</div>`;
+const foot = veil.querySelector('em')!;
+const closeBtn = veil.querySelector<HTMLButtonElement>('.card-close')!;
+const showTouchHelp = (on: boolean, first = false) => {
+  helpOpen = on;
+  if (on) foot.textContent = first ? 'Tap to begin' : '';
+  veil.classList.toggle('open', on);
+  helpButton.classList.toggle('on', on);
+  helpButton.setAttribute('aria-expanded', String(on));
+};
+helpButton.addEventListener('click', () => { showTouchHelp(!helpOpen); helpButton.blur(); });
+closeBtn.addEventListener('click', (e) => { e.stopPropagation(); showTouchHelp(false); closeBtn.blur(); });
+veil.addEventListener('pointerdown', (e) => e.stopPropagation());
+veil.addEventListener('click', (e) => { e.stopPropagation(); showTouchHelp(false); });
+addEventListener('keydown', (e) => {
+  if (e.code === 'Escape' && helpOpen) { e.preventDefault(); showTouchHelp(false); }
 });
 addEventListener('keydown', (e) => { if (!fungarium.isOpen) keys.add(e.code); });
 addEventListener('keyup', (e) => keys.delete(e.code));
@@ -571,9 +644,11 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Space' && !fungarium.isOpen && !e.repeat) { e.preventDefault(); if (!me.climb && me.hop <= 0) me.vy = HOP; }
   if (e.code === 'Escape' && fungarium.isOpen) fungarium.close();
 });
-/** Where the sight in the middle of the screen lands: on the moss, or aimed over it, a couple of steps that way. */
+/** Where the sight in the middle of the screen lands: a squirrel if aimed at one, else the moss or a couple of steps ahead. */
 function aimAt(far = 2.6) {
   const hit = groundAt(innerWidth / 2, innerHeight / 2);
+  const sq = squirrels.pickRay(rc.ray.origin, rc.ray.direction, 11);
+  if (sq) return sq.pos;
   if (hit) return hit;
   const d = rc.ray.direction;
   const l = Math.hypot(d.x, d.z) || 1;
@@ -582,9 +657,12 @@ function aimAt(far = 2.6) {
   return new THREE.Vector3(x, pd && pd.u < 1 ? pd.puddle.y : groundHeight(x, z), z);
 }
 const SOW_REACH = 1.05; // within this distance a click sows right on the moss; beyond it, the slingshot fires at once
-/** Click or tap to sow near you, or automatically fire an immediate slingshot shot when aiming beyond reach. */
+/** Click or tap to sow near you, or automatically fire an immediate slingshot shot when aiming beyond reach or at a squirrel. */
 function throwNear(cx = innerWidth / 2, cy = innerHeight / 2) {
   const hit = groundAt(cx, cy);
+  // clicking a shy squirrel (on the moss or up on a trunk) automatically launches a slingshot shot straight at it
+  const sq = squirrels.pickRay(rc.ray.origin, rc.ray.direction, 11);
+  if (sq) { throwTo(sq.pos, true); return; }
   const o = camera.position, r = rc.ray.direction; // groundAt aimed the ray through the point
   const h = Math.hypot(r.x, r.z) || 1;
   // how far along the line of sight, measured flat
@@ -603,6 +681,10 @@ function throwNear(cx = innerWidth / 2, cy = innerHeight / 2) {
   const pd = puddleAt(x, z);
   throwTo(new THREE.Vector3(x, pd && pd.u < 1 ? pd.puddle.y : groundHeight(x, z), z), false);
 }
+const SPORE_CAP_COL: Record<FungusKind, number> = {
+  funnel: 0x9b6e24, finger: 0xd9a832, chanterelle: 0xe69e18, puffball: 0xd6cdb4,
+  agaric: 0xc42212, porcini: 0x6b3e1e, slippery: 0x7c451c, morel: 0x5c422c, waxcap: 0x6a6358,
+};
 /** Flung at the sight, arcing over the moss like a grenade. */
 function throwAt() { throwTo(aimAt(), true); }
 function throwTo(hit: THREE.Vector3, far: boolean) {
@@ -619,19 +701,23 @@ function throwTo(hit: THREE.Vector3, far: boolean) {
     hit.y = groundHeight(hit.x, hit.z);
   }
   pouch.kick();
-  // the slingshot lets fly either way; flung, the pinch leaves from its pouch, sown, it is let go in front of you
-  sling.fire();
-  const from = far ? sling.pouchWorld(camera) : camera.position.clone().add(new THREE.Vector3(0, -0.03, 0)).addScaledVector(camera.getWorldDirection(new THREE.Vector3()), 0.15);
+  // flung shots leave from the mushroom held in the right hand; close sowings release just ahead of the eye
+  const from = far
+    ? camera.localToWorld(new THREE.Vector3(0.045, -0.055, -0.17))
+    : camera.position.clone().add(new THREE.Vector3(0, -0.03, 0)).addScaledVector(camera.getWorldDirection(new THREE.Vector3()), 0.15);
   const kind = throwKind;
   const land = (p: THREE.Vector3, size: number) => {
+    const hitSq = squirrels.dustNear(p, 1.05, new THREE.Color(SPORE_CAP_COL[kind]));
     const pd = puddleAt(p.x, p.z);
-    if (pd && pd.u < 1.0) {
+    if (pd && pd.u < 1.0 && p.y <= pd.puddle.y + 0.15) {
       sound.plop(p, size);
       puddles.splash(p.x, p.z, clock.elapsedTime, 0.7 + 0.5 * size);
       if (pd.u < 0.94) return; // spores landing in open water ripple instead of sprouting underwater
     } else {
       sound.puff(p, size);
     }
+    // if the shot hit a squirrel perched high up on a trunk, dust it without spawning floating mushrooms in mid-air
+    if (hitSq && p.y > groundHeight(p.x, p.z) + 0.35) return;
     // the cloud settles first; then, one after another, they push up
     setTimeout(() => {
       fungi.spawn(kind, p.x, fungusFoot(p.x, p.z), p.z);
@@ -655,12 +741,14 @@ function throwTo(hit: THREE.Vector3, far: boolean) {
 const ray = new THREE.Vector3();
 const FOCUS_FUNGI = 3; // only fungi this near are tried: past that the moss or a trunk is found anyway, and with
 // hundreds sown, trying them all at every step of the ray was the cost
-function focusDistance() {
+function focusDistance(fast = false) {
   camera.getWorldDirection(ray);
   const o = camera.position;
   const nearFungi = fungi.list.filter((c) => Math.hypot(c.x - o.x, c.z - o.z) < FOCUS_FUNGI + c.radius);
   const nearTrunks = trees.trunks.filter((t) => Math.hypot(t.x - o.x, t.z - o.z) < 8 + t.r * 1.6);
-  for (let t = 0.03; t < 8; t += t < 1 ? 0.01 : 0.04) {
+  const stepNear = fast ? 0.045 : 0.01;
+  const stepFar = fast ? 0.2 : 0.04;
+  for (let t = 0.03; t < 8; t += t < 1 ? stepNear : stepFar) {
     const x = o.x + ray.x * t, y = o.y + ray.y * t, z = o.z + ray.z * t;
     const pd = puddleAt(x, z);
     const surf = Math.max(groundHeight(x, z) + 0.05, pd && pd.u < 1 ? pd.puddle.y : -Infinity);
@@ -839,7 +927,7 @@ const sunScreen = new THREE.Vector3();
 const camDir = new THREE.Vector3();
 let focus = 1;
 // dev: tuning handles in the console
-if (import.meta.env.DEV) Object.assign(window, { renderShadow, foliage, oaks, boulders, floorBits, puddles, sound, forest, trees, ants, ferns, props, fungi, fungarium, spores, throwAt, shellMat, lensMat, atmosMat, camera, aoPass, lens, atmos, beautyRT, scene, renderer, composer, world, me, look });
+if (import.meta.env.DEV) Object.assign(window, { renderShadow, foliage, oaks, boulders, floorBits, puddles, squirrels, sound, forest, trees, ants, ferns, props, fungi, fungarium, spores, throwAt, shellMat, lensMat, atmosMat, camera, aoPass, lens, atmos, beautyRT, scene, renderer, composer, world, me, look });
 // loading (as day 12's ink drawing): the splash, a card in the middle, over the forest drawn as a golden wire mesh
 // (everything in its plain geometry, the moss's shells one sheet). Once the models are in and the picture's
 // shaders compiled, and the card has been up two seconds and a half, the card goes and the picture fades in over
@@ -876,6 +964,7 @@ function drawWire() {
   document.body.append(snap);
   loading = false;
   document.body.classList.remove('loading');
+  if (touch && !document.body.classList.contains('clean')) showTouchHelp(true, true);
   splash!.classList.add('gone');
   setTimeout(() => splash!.remove(), 1000);
   // the picture's first frames underneath first, then the mesh fades off them
@@ -898,6 +987,7 @@ if (params.has('debug')) vegboard([
   { name: 'leaves, sorrel', objects: [floorBits.root] },
   { name: 'grass, flowers', objects: floorBits.flora },
   { name: 'puddles', objects: [puddles.root] },
+  { name: 'squirrels', objects: [squirrels.root] },
 ], () => shadowCentre.set(Infinity, 0, 0), [
   // to the nearest oak, a crown's width off on its sunny side, looking up at it
   { label: 'go to oak', run: () => {
@@ -915,9 +1005,112 @@ if (params.has('debug')) vegboard([
     me.x = p.x - SUN_FLAT.x * d; me.z = p.z - SUN_FLAT.y * d;
     look.yaw = look.tYaw = Math.atan2(-(p.x - me.x), -(p.z - me.z)); look.pitch = look.tPitch = -0.22;
   } },
+  // to a squirrel, keeping just outside its flee range so you can watch it or lob spores at it
+  { label: 'go to squirrel', run: () => {
+    const sq = squirrels.list.slice().sort((a, b) => Math.hypot(a.x - me.x, a.z - me.z) - Math.hypot(b.x - me.x, b.z - me.z))[0];
+    if (!sq) return;
+    const a = Math.atan2(lightDir.z, lightDir.x) + 0.6;
+    me.x = sq.x - Math.cos(a) * 4.7; me.z = sq.z - Math.sin(a) * 4.7;
+    look.yaw = look.tYaw = Math.atan2(-(sq.x - me.x), -(sq.z - me.z));
+    look.pitch = look.tPitch = THREE.MathUtils.clamp(Math.atan2(sq.y + 0.12 - (groundHeight(me.x, me.z) + 0.14), 4.7), -0.4, 0.7);
+  } },
 ]);
 
+// Optional live performance HUD (?fps, ?bench, or ?debug) + Three.js Stats graph + mobile adaptive DPR scaler
+const bench = params.has('bench');
+const showPerf = params.has('fps') || bench || params.has('debug');
+const stats = showPerf ? (() => {
+  const s = new Stats();
+  s.showPanel(0); // 0: fps, 1: ms, 2: mb (tap to cycle)
+  s.dom.style.cssText = 'position:fixed;top:10px;left:10px;z-index:9999;cursor:pointer;opacity:0.9';
+  for (const ev of ['pointerdown', 'pointerup', 'touchstart']) s.dom.addEventListener(ev, (e) => e.stopPropagation());
+  document.body.appendChild(s.dom);
+  return s;
+})() : null;
+const fpsEl = showPerf ? (() => {
+  const el = document.createElement('div');
+  el.style.cssText = 'position:fixed;top:10px;left:96px;z-index:9999;padding:4px 8px;border-radius:6px;background:rgba(16,13,9,0.78);color:#e6d5b8;font:11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:0.02em;pointer-events:none;white-space:nowrap';
+  document.body.appendChild(el);
+  renderer.info.autoReset = false;
+  return el;
+})() : null;
+let dprLocked = !!fixedDpr;
+let peakEl: HTMLElement | null = null;
+if (bench) {
+  // Touch-friendly A/B profiler bar to isolate the exact bottleneck live on a phone
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;top:64px;left:10px;z-index:9999;display:flex;flex-wrap:wrap;gap:5px;max-width:calc(100vw - 20px)';
+  for (const ev of ['pointerdown', 'pointerup', 'touchstart', 'click']) bar.addEventListener(ev, (e) => e.stopPropagation());
+  const btn = (label: string, onClick: (b: HTMLButtonElement) => void) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.style.cssText = 'padding:5px 8px;border-radius:6px;border:1px solid rgba(230,213,184,0.35);background:rgba(16,13,9,0.82);color:#e6d5b8;font:11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer';
+    b.addEventListener('click', () => onClick(b));
+    bar.appendChild(b);
+    return b;
+  };
+  const dprs = [0.95, 0.75, 0.60];
+  let di = 0;
+  btn(`DPR ${curDpr.toFixed(2)}`, (b) => {
+    dprLocked = true;
+    di = (di + 1) % dprs.length;
+    curDpr = dprs[di];
+    resize();
+    b.textContent = `DPR ${curDpr.toFixed(2)}`;
+  });
+  let dofOn = true;
+  btn('DOF ON', (b) => {
+    dofOn = !dofOn;
+    lensMat.uniforms.uAperture.value = dofOn ? 0.22 : 0;
+    b.textContent = `DOF ${dofOn ? 'ON' : 'OFF'}`;
+    b.style.opacity = dofOn ? '1' : '0.55';
+  });
+  const shellSteps = [SHELLS, 4, 1];
+  let si = 0;
+  btn(`SHELLS ${SHELLS}`, (b) => {
+    si = (si + 1) % shellSteps.length;
+    world.maxShells = shellSteps[si];
+    world.applyPerf();
+    b.textContent = `SHELLS ${world.maxShells}`;
+  });
+  btn('FRONDS ON', (b) => {
+    world.showFronds = !world.showFronds;
+    world.applyPerf();
+    b.textContent = `FRONDS ${world.showFronds ? 'ON' : 'OFF'}`;
+    b.style.opacity = world.showFronds ? '1' : '0.55';
+  });
+  btn('FLORA ON', (b) => {
+    floorBits.root.visible = !floorBits.root.visible;
+    b.textContent = `FLORA ${floorBits.root.visible ? 'ON' : 'OFF'}`;
+    b.style.opacity = floorBits.root.visible ? '1' : '0.55';
+  });
+  btn('FERNS ON', (b) => {
+    ferns.root.visible = !ferns.root.visible;
+    b.textContent = `FERNS ${ferns.root.visible ? 'ON' : 'OFF'}`;
+    b.style.opacity = ferns.root.visible ? '1' : '0.55';
+  });
+  peakEl = document.createElement('div');
+  peakEl.style.cssText = 'flex-basis:100%;padding:3px 7px;border-radius:6px;background:rgba(16,13,9,0.78);color:#f0c97d;font:10px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none';
+  peakEl.textContent = 'peak: waiting…';
+  bar.appendChild(peakEl);
+  document.body.appendChild(bar);
+}
+let peakMs = 0, peakAt = 0, peakText = '';
+let lastFrameAt = performance.now();
+let avgMs = 16.7;
+let avgJsMs = 2.0;
+let lastDprAdjust = 0;
+let lastHudAt = 0;
+let focusTarget = 1;
+let lastFocusAt = -999;
+
 renderer.setAnimationLoop(() => {
+  stats?.begin();
+  const frameNow = performance.now();
+  const rawMs = frameNow - lastFrameAt;
+  lastFrameAt = frameNow;
+  if (rawMs > 1 && rawMs < 150) avgMs += (rawMs - avgMs) * 0.1;
   const dt = Math.min(clock.getDelta(), 0.05);
   shellMat.uniforms.uTime.value = clock.elapsedTime;
   const { fx, fz } = crawl(dt);
@@ -943,31 +1136,69 @@ renderer.setAnimationLoop(() => {
   spores.update(dt, clock.elapsedTime);
   dust.update(groundHeight(me.x, me.z));
   motes.update(groundHeight(me.x, me.z));
+  // On phones, budget at most ONE heavy streaming/shadow build per frame so walking never stacks multiple stalls
+  let busy = false;
+  const t0 = performance.now();
+  const wBefore = world.chunks.size;
   world.update(me.x, me.z, fx, fz, 1);
-  props.update(me.x, me.z);
-  ferns.update(me.x, me.z, dt);
+  const tw = performance.now() - t0;
+  if (coarse && (tw > 4 || world.chunks.size !== wBefore)) busy = true;
+
+  const t1 = performance.now();
+  if (!busy) {
+    if (props.update(me.x, me.z) && coarse) busy = true;
+  }
+  let tfn = 0;
+  if (!busy) {
+    const tf0 = performance.now();
+    if (ferns.update(me.x, me.z, dt) && coarse) busy = true;
+    tfn = performance.now() - tf0;
+  }
   trees.update(me.x, me.z);
   oaks.update(me.x, me.z);
   foliage.update(trees.trunks, camera.position);
-  floorBits.update(me.x, me.z);
+  let tfl = 0;
+  if (!busy) {
+    const tl0 = performance.now();
+    if (floorBits.update(me.x, me.z) && coarse) busy = true;
+    tfl = performance.now() - tl0;
+  }
   puddles.update(me.x, me.z);
-  boulders.update(me.x, me.z);
+  let tb = 0;
+  if (!busy) {
+    const tb0 = performance.now();
+    if (boulders.update(me.x, me.z) && coarse) busy = true;
+    tb = performance.now() - tb0;
+  }
   ants.update(dt, me.x, me.z, trees.trunks);
-  placeFarFloor(me.x, me.z);
-  // the shadow map follows a point ahead of you
-  const centre = new THREE.Vector3(me.x + fx * 1.4, me.y, me.z + fz * 1.4);
+  squirrels.update(dt, me.x, me.z, fx, fz, trees.trunks);
+  if (!busy) placeFarFloor(me.x, me.z);
+  const tRest = performance.now() - t1 - tfn - tfl - tb;
+
+  // shadow map: on phones centre on the walker (360° radius 3.5 m) so turning your head NEVER re-renders shadows;
+  // walking only re-renders every ~1.1 m / 1.2 s and never on the same frame as a chunk/fern/floor build
+  const centre = coarse ? new THREE.Vector3(me.x, me.y, me.z) : new THREE.Vector3(me.x + fx * 1.4, me.y, me.z + fz * 1.4);
   const now = performance.now();
-  // only when you have moved, or something near grew or arrived: new moss far off does not change it
-  if ((centre.distanceTo(shadowCentre) > 0.35 || fungi.changed || ferns.changed) && now - lastShadow > (coarse ? 450 : 250)) {
+  const wantShadow = centre.distanceTo(shadowCentre) > (coarse ? 1.1 : 0.35) || fungi.changed || (!coarse && ferns.changed);
+  let tsh = 0;
+  if (!busy && wantShadow && now - lastShadow > (coarse ? 1200 : 250)) {
+    const ts0 = performance.now();
     renderShadow(centre);
+    tsh = performance.now() - ts0;
     world.changed = false;
     fungi.changed = false;
     ferns.changed = false;
     trees.changed = false;
     lastShadow = now;
   }
-  // autofocus on whatever is straight ahead, eased like a lens hunting a little
-  focus += (focusDistance() - focus) * Math.min(1, dt * 5);
+  // autofocus on whatever is straight ahead (phones sample 40 coarse steps at 10 Hz -> ~75x less CPU)
+  if (!coarse) {
+    focusTarget = focusDistance(false);
+  } else if (frameNow - lastFocusAt > 100) {
+    lastFocusAt = frameNow;
+    focusTarget = focusDistance(true);
+  }
+  focus += (focusTarget - focus) * Math.min(1, dt * 5);
   lensMat.uniforms.uFocus.value = focusHold.hold ? focusHold.at : focus;
   atmosMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
   atmosMat.uniforms.uCamWorld.value.copy(camera.matrixWorld);
@@ -978,14 +1209,59 @@ renderer.setAnimationLoop(() => {
   atmosMat.uniforms.uSunOn.value = THREE.MathUtils.smoothstep(camera.getWorldDirection(camDir).dot(lightDir), 0.0, 0.5);
   atmosMat.uniforms.uAspect.value = camera.aspect;
   atmosMat.uniforms.uGroundY.value = groundHeight(me.x, me.z);
-  if (loading) { drawWire(); forest.update(dt); return; }
+  if (loading) { drawWire(); forest.update(dt); stats?.end(); return; }
+  // Mobile adaptive DPR: gently nudge between 0.75 and 0.95 only if sustained FPS drops below ~30
+  if (coarse && !dprLocked && clock.elapsedTime > 3.5 && frameNow - lastDprAdjust > 2500) {
+    if (avgMs > 34 && curDpr > 0.75) {
+      curDpr = Math.max(0.75, +(curDpr - 0.05).toFixed(2));
+      lastDprAdjust = frameNow;
+      resize();
+    } else if (avgMs < 19 && curDpr < 0.95) {
+      curDpr = Math.min(0.95, +(curDpr + 0.05).toFixed(2));
+      lastDprAdjust = frameNow;
+      resize();
+    }
+  }
+  if (fpsEl) renderer.info.reset();
+  const tr0 = performance.now();
   renderer.setRenderTarget(beautyRT);
   renderer.render(scene, camera);
-  renderer.setRenderTarget(null);
-  composer.render();
-  sling.visible = !fungarium.isOpen && !document.body.classList.contains('clean');
-  if (throwKind !== slingKind) { slingKind = throwKind; sling.swap(); } // other spores: down and up with them
-  sling.update(dt, camera, lightDir, charging, me.bob, Math.min(1, Math.hypot(me.speed, me.side) / 0.2), look.yaw, look.pitch);
-  sling.render(renderer);
+  if (coarse && postRT) {
+    // beautyRT -> postRT (atmos fog/mist/beams + spores/dust) -> screen (fast 12-tap macro DOF + film grade)
+    renderer.setRenderTarget(postRT);
+    renderer.render(atmosQuad, atmosCam);
+    const auto = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.render(fxScene, camera);
+    renderer.autoClear = auto;
+    renderer.setRenderTarget(null);
+    renderer.render(lensQuad, atmosCam);
+  } else {
+    renderer.setRenderTarget(null);
+    composer.render();
+  }
+  const tRnd = performance.now() - tr0;
+  if (!fungarium.isOpen && !document.body.classList.contains('clean')) {
+    annotations.update(dt, camera);
+    minimap.update(me.x, me.z, look.yaw, camera.fov, clock.elapsedTime);
+  }
+  const ta0 = performance.now();
   forest.update(dt);
+  const tAud = performance.now() - ta0;
+  const jsMs = performance.now() - frameNow;
+  avgJsMs += (jsMs - avgJsMs) * 0.15;
+  if (peakEl) {
+    if (frameNow - peakAt > 2500 || rawMs > peakMs) {
+      peakMs = frameNow - peakAt > 2500 ? rawMs : Math.max(peakMs, rawMs);
+      peakAt = frameNow;
+      peakText = `peak ${rawMs.toFixed(0)}ms (js ${jsMs.toFixed(1)}) | w:${tw.toFixed(1)} fn:${tfn.toFixed(1)} fl:${tfl.toFixed(1)} b:${tb.toFixed(1)} sh:${tsh.toFixed(1)} rst:${tRest.toFixed(1)} rnd:${tRnd.toFixed(1)} aud:${tAud.toFixed(1)}`;
+    }
+  }
+  if (fpsEl && frameNow - lastHudAt > 250) {
+    lastHudAt = frameNow;
+    const r = renderer.info.render;
+    fpsEl.textContent = `${Math.round(1000 / Math.max(avgMs, 1))} fps · ${avgMs.toFixed(1)}ms (js ${avgJsMs.toFixed(1)}) · ${r.calls}c · ${(r.triangles / 1000).toFixed(0)}k · dpr ${renderer.getPixelRatio().toFixed(2)}`;
+    if (peakEl && peakText) peakEl.textContent = peakText;
+  }
+  stats?.end();
 });
