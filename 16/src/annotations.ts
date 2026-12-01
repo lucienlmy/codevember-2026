@@ -66,9 +66,15 @@ function codeOf(id: string) {
   return String(100 + ((h >>> 0) % 899));
 }
 
+const LABEL_W = 280;
+const LABEL_H = 38;
+const LABEL_PAD = 6;
+
 export class Annotations {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private labelCanvas: HTMLCanvasElement;
+  private labelCtx: CanvasRenderingContext2D;
   private tracks = new Map<string, Track>();
   private proj = new THREE.Vector3();
   private camDir = new THREE.Vector3();
@@ -85,6 +91,8 @@ export class Annotations {
     this.canvas.setAttribute('aria-hidden', 'true');
     document.body.append(this.canvas);
     this.ctx = this.canvas.getContext('2d')!;
+    this.labelCanvas = document.createElement('canvas');
+    this.labelCtx = this.labelCanvas.getContext('2d')!;
     this.enabled = startOn;
     this.resize();
     addEventListener('resize', () => this.resize());
@@ -108,6 +116,8 @@ export class Annotations {
     this.h = innerHeight;
     this.canvas.width = Math.round(this.w * this.dpr);
     this.canvas.height = Math.round(this.h * this.dpr);
+    this.labelCanvas.width = Math.round(LABEL_W * this.dpr);
+    this.labelCanvas.height = Math.round(LABEL_H * this.dpr);
   }
 
   update(dt: number, camera: THREE.PerspectiveCamera) {
@@ -142,7 +152,7 @@ export class Annotations {
       const sx = nx * W, sy = ny * H;
       // avoid colliding with the top-left title plate, top-right buttons, and bottom-right mushroom picker
       if (sx < 230 && sy < 100) return;
-      if (sx > W - 180 && sy < 210) return;
+      if (sx > W - 155 && sy < 72) return;
       if (sx > W - 165 && sy > H - 175) return;
       const box = THREE.MathUtils.clamp((worldR * 2 * focal) / dist, 16, 118);
       const centerDist = Math.hypot(nx - 0.5, ny - 0.5);
@@ -178,32 +188,48 @@ export class Annotations {
       push(`fern:${f.x.toFixed(1)},${f.z.toFixed(1)}`, f.x, g + 0.28, f.z, 0.24, 'Bracken fern', 'Pteridium aquilinum', 'fern', 1.35, 5.5);
     }
 
-    // 5. Live wood ants (closest 3 crawling in front of you)
-    const antArr = this.src.ants.mesh.instanceMatrix.array as Float32Array;
-    const antN = Math.min(this.src.ants.mesh.count, 120);
+    // 5. Live wood ants (closest 3 crawling in front of you across near/mid LODs)
     let antAdded = 0;
-    for (let i = 0; i < antN && antAdded < 3; i++) {
-      const ax = antArr[i * 16 + 12], ay = antArr[i * 16 + 13], az = antArr[i * 16 + 14];
-      if (Math.hypot(ax - cx, az - cz) > 1.35) continue;
-      push(`ant:${i}`, ax, ay + 0.006, az, 0.022, 'Wood ant', 'Formica rufa', 'ant', 1.9, 1.4);
-      antAdded++;
+    for (let lv = 0; lv < this.src.ants.levels.length && antAdded < 3; lv++) {
+      const antMesh = this.src.ants.levels[lv];
+      const antArr = antMesh.instanceMatrix.array as Float32Array;
+      const antN = Math.min(antMesh.count, 120);
+      for (let i = 0; i < antN && antAdded < 3; i++) {
+        const ax = antArr[i * 16 + 12], ay = antArr[i * 16 + 13], az = antArr[i * 16 + 14];
+        if (Math.hypot(ax - cx, az - cz) > 1.35) continue;
+        push(`ant:${lv}:${i}`, ax, ay + 0.006, az, 0.022, 'Wood ant', 'Formica rufa', 'ant', 1.9, 1.4);
+        antAdded++;
+      }
     }
 
-    // 6. Trees (birch, spruce, pine)
+    // 6. Trees (birch, spruce, pine) — slide anchor height up the trunk & canopy when looking upward
+    const lookUp = THREE.MathUtils.smoothstep(this.camDir.y, 0.06, 0.45);
+    const camHoriz = Math.max(0.18, Math.hypot(this.camDir.x, this.camDir.z));
+    const treeHorizMax = 11.5 + lookUp * 10;
+    const treeDistMax = 12.5 + lookUp * 16;
     for (const t of this.src.trees.trunks) {
       const d = Math.hypot(t.x - cx, t.z - cz);
-      if (d > 11.5) continue;
+      if (d > treeHorizMax) continue;
       const g = groundHeight(t.x, t.z);
-      const isPine = !t.birch && ((Math.imul(Math.round(t.x * 10), 73856093) ^ Math.imul(Math.round(t.z * 10), 19349663)) & 1) === 0;
+      const isPine = !t.birch && !t.spruce;
       const name = t.birch ? 'Silver birch' : isPine ? 'Scots pine' : 'Norway spruce';
       const latin = t.birch ? 'Betula pendula' : isPine ? 'Pinus sylvestris' : 'Picea abies';
-      push(`tr:${t.x.toFixed(1)},${t.z.toFixed(1)}`, t.x, g + Math.min(1.8, Math.max(0.45, cy - g + 0.35)), t.z, t.r * 1.45, name, latin, name, 1.1, 11.5);
+      const rayY = cy + (this.camDir.y / camHoriz) * d;
+      const minH = g + Math.min(1.8, Math.max(0.45, cy - g + 0.35));
+      const maxH = g + Math.max(2.2, t.h * 0.88);
+      const aimY = THREE.MathUtils.clamp(rayY, minH, maxH);
+      const crownFrac = THREE.MathUtils.clamp((aimY - g) / Math.max(1, t.h), 0, 1);
+      const worldR = t.r * (1.45 + crownFrac * 2.2);
+      push(`tr:${t.x.toFixed(1)},${t.z.toFixed(1)}`, t.x, aimY, t.z, worldR, name, latin, name, 1.1 + lookUp * 1.4, treeDistMax);
     }
 
-    // 7. Ancient oaks
+    // 7. Ancient oaks — track up into the spreading canopy when looking up
     for (const o of this.src.oaks.oaks) {
+      const d = Math.hypot(o.x - cx, o.z - cz);
       const g = groundHeight(o.x, o.z);
-      push(`oak:${o.x.toFixed(1)},${o.z.toFixed(1)}`, o.x, g + 1.4 * o.s, o.z, 0.85 * o.s, 'Pedunculate oak', 'Quercus robur', 'oak', 1.5, 22);
+      const rayY = cy + (this.camDir.y / camHoriz) * d;
+      const aimY = THREE.MathUtils.clamp(rayY, g + 1.4 * o.s, g + 9.5 * o.s);
+      push(`oak:${o.x.toFixed(1)},${o.z.toFixed(1)}`, o.x, aimY, o.z, (0.85 + lookUp * 0.75) * o.s, 'Pedunculate oak', 'Quercus robur', 'oak', 1.5 + lookUp * 1.2, 22 + lookUp * 14);
     }
 
     // 8. Mossy granite boulders
@@ -313,16 +339,20 @@ export class Annotations {
       ctx.fillRect(tr.sx - 1, tr.sy - 1, 2, 2);
     }
 
-    // 3. Featured corner-bracket reticles, tiny crimson '+' ticks, and uppercase tech/botanical labels
-    ctx.textBaseline = 'alphabetic';
+    // 3. Featured corner-bracket reticles, tiny crimson '+' ticks, and subpixel-antialiased tech/botanical labels
+    const lctx = this.labelCtx;
+    (lctx as CanvasRenderingContext2D & { textRendering?: string }).textRendering = 'geometricPrecision';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     for (const tr of active) {
       if (!tr.featured) continue;
       const a = tr.alpha * this.masterAlpha;
       const s = Math.max(36, tr.box);
       const h = s * 0.5;
       const arm = Math.min(11, Math.max(6, s * 0.2));
-      const x0 = Math.round(tr.sx - h) + 0.5, y0 = Math.round(tr.sy - h) + 0.5;
-      const x1 = Math.round(tr.sx + h) - 0.5, y1 = Math.round(tr.sy + h) - 0.5;
+      // Keep exact floating-point coordinates (no Math.round snapping) so brackets & text glide smoothly
+      const x0 = tr.sx - h, y0 = tr.sy - h;
+      const x1 = tr.sx + h, y1 = tr.sy + h;
 
       // Skip software shadowBlur on phones (notoriously slow on mobile 2D canvas); use fast 1px dark offset instead
       if (!coarse) {
@@ -349,24 +379,33 @@ export class Annotations {
       ctx.moveTo(tr.sx, tr.sy - 3.5); ctx.lineTo(tr.sx, tr.sy + 3.5);
       ctx.stroke();
 
-      // Crisp uppercase specimen label + normalized X/Y coordinates & Latin binomial
-      const tx = x0;
-      const ty = y0 - 8;
+      // Render label at fixed integer origin into an offscreen buffer, then drawImage at fractional (x0, y0)
+      // so GPU bilinear filtering animates the glyphs smoothly without OS pixel-grid baseline jumping.
       const line1 = `${tr.name.toUpperCase()}-${tr.code}`;
       const line2 = `X${tr.nx.toFixed(3)} Y${tr.ny.toFixed(3)}  ${tr.latin.toUpperCase()}`;
+      lctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      lctx.clearRect(0, 0, LABEL_W, LABEL_H);
+      lctx.textBaseline = 'alphabetic';
       if (!coarse) {
-        ctx.shadowColor = `rgba(10, 8, 5, ${(0.85 * a).toFixed(3)})`;
-        ctx.shadowBlur = 5;
+        lctx.shadowColor = 'rgba(10, 8, 5, 0.85)';
+        lctx.shadowBlur = 5;
+      } else {
+        lctx.shadowBlur = 0;
       }
-      ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-      if (coarse) { ctx.fillStyle = `rgba(10, 8, 5, ${(0.75 * a).toFixed(3)})`; ctx.fillText(line1, tx + 1, ty - 10); }
-      ctx.fillStyle = `rgba(244, 244, 242, ${(0.96 * a).toFixed(3)})`;
-      ctx.fillText(line1, tx, ty - 11);
+      lctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+      if (coarse) { lctx.fillStyle = 'rgba(10, 8, 5, 0.75)'; lctx.fillText(line1, LABEL_PAD + 1, LABEL_PAD + 12); }
+      lctx.fillStyle = 'rgba(244, 244, 242, 0.96)';
+      lctx.fillText(line1, LABEL_PAD, LABEL_PAD + 11);
 
-      ctx.font = '400 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-      if (coarse) { ctx.fillStyle = `rgba(10, 8, 5, ${(0.7 * a).toFixed(3)})`; ctx.fillText(line2, tx + 1, ty + 1); }
-      ctx.fillStyle = `rgba(244, 244, 242, ${(0.68 * a).toFixed(3)})`;
-      ctx.fillText(line2, tx, ty);
+      lctx.font = '400 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+      if (coarse) { lctx.fillStyle = 'rgba(10, 8, 5, 0.7)'; lctx.fillText(line2, LABEL_PAD + 1, LABEL_PAD + 23); }
+      lctx.fillStyle = 'rgba(244, 244, 242, 0.68)';
+      lctx.fillText(line2, LABEL_PAD, LABEL_PAD + 22);
+
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.drawImage(this.labelCanvas, x0 - LABEL_PAD, y0 - 8 - (LABEL_PAD + 22), LABEL_W, LABEL_H);
+      ctx.restore();
     }
 
     ctx.restore();

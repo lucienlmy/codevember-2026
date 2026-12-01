@@ -16,7 +16,7 @@ import * as THREE from 'three';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { mulberry32, noise3 } from './noise';
 import { mossLighting } from './shaders';
-import { groundHeight, mossAt, trunkInCell, puddleAt, clearing, TREE_CELL } from './world';
+import { groundHeight, mossAt, trunkInCell, puddleAt, clearing, hummockZone, TREE_CELL } from './world';
 import { COARSE } from './perf';
 
 const coarse = COARSE;
@@ -24,7 +24,8 @@ const CELL = 1.0;
 const RANGE = coarse ? 4.5 : 6;
 const DROP = RANGE + 1.5;
 
-type Kind = 'LEAF' | 'SORREL' | 'GRASS' | 'FLOWER' | 'CUP' | 'CUSHION' | 'STONE';
+export type FloorKind = 'LEAF' | 'SORREL' | 'GRASS' | 'FLOWER' | 'CUP' | 'CUSHION' | 'STONE';
+type Kind = FloorKind;
 const MAX: Record<Kind, number> = {
   LEAF: coarse ? 5500 : 9000, SORREL: coarse ? 5500 : 9000,
   GRASS: coarse ? 5500 : 12000,
@@ -55,8 +56,9 @@ function birchNear(x: number, z: number) {
 const mossTop = (x: number, z: number) => { const g = groundHeight(x, z); return g + 0.032 * mossAt(x, g, z); };
 
 /** A leaf card: across -0.5..0.5 (x), along 0..1 (z), flat; the vertex shader curls it. */
-function leafGeometry() {
-  const g = new THREE.PlaneGeometry(1, 1, 4, 6);
+function leafGeometry(lod: 0 | 1 | 2 = 0) {
+  const segs: readonly [number, number] = lod === 0 ? [4, 6] : lod === 1 ? [2, 3] : [2, 1];
+  const g = new THREE.PlaneGeometry(1, 1, segs[0], segs[1]);
   g.rotateX(-Math.PI / 2);
   g.translate(0, 0, 0.5);
   return g;
@@ -67,9 +69,10 @@ function leafGeometry() {
  * vertex shader stretches it to the plant's height) and three leaflets out at a third of a turn each, a little
  * folded along the midrib and drooping at the tips. uv: (across -0.5..0.5, along 0..1); part 0 stem, 1 leaflet.
  */
-function sorrelGeometry() {
+function sorrelGeometry(lod: 0 | 1 | 2 = 0) {
   const pos: number[] = [], uv: number[] = [], part: number[] = [], idx: number[] = [];
-  for (let s = 0; s < 2; s++) {
+  const stemCards = lod === 2 ? 1 : 2;
+  for (let s = 0; s < stemCards; s++) {
     const a = s * Math.PI / 2, cx = Math.cos(a) * 0.04, cz = Math.sin(a) * 0.04;
     const b = pos.length / 3;
     pos.push(-cx, -1, -cz, cx, -1, cz, -cx, 0, -cz, cx, 0, cz);
@@ -77,7 +80,7 @@ function sorrelGeometry() {
     part.push(0, 0, 0, 0);
     idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
   }
-  const NA = 3, NL = 4;
+  const NA = 3, NL = lod === 0 ? 4 : lod === 1 ? 2 : 1;
   for (let k = 0; k < 3; k++) {
     const a = k * Math.PI * 2 / 3;
     const dx = Math.cos(a), dz = Math.sin(a), px = -dz, pz = dx;
@@ -107,8 +110,9 @@ function sorrelGeometry() {
 }
 
 /** A slender grass blade, 1 unit tall along +y, slight V-fold across x (-0.5..0.5); vertex shader arches and sways it. */
-function grassGeometry() {
-  const NA = 3, NL = 5;
+function grassGeometry(lod: 0 | 1 | 2 = 0) {
+  const NA = lod === 0 ? 3 : 2;
+  const NL = lod === 0 ? 5 : lod === 1 ? 3 : 2;
   const pos: number[] = [], uv: number[] = [], idx: number[] = [];
   for (let j = 0; j <= NL; j++) {
     const t = j / NL;
@@ -135,9 +139,10 @@ function grassGeometry() {
  * A small woodland wildflower: thin crossed stem down to -1 (stretched by iData.x like sorrel, part = 0)
  * and a softly cupped blossom disc at the origin (part = 1, uv -0.5..0.5; petals cut in the fragment shader).
  */
-function flowerGeometry() {
+function flowerGeometry(lod: 0 | 1 | 2 = 0) {
   const pos: number[] = [], uv: number[] = [], part: number[] = [], idx: number[] = [];
-  for (let s = 0; s < 2; s++) {
+  const stemCards = lod === 2 ? 1 : 2;
+  for (let s = 0; s < stemCards; s++) {
     const a = s * Math.PI / 2, cx = Math.cos(a) * 0.032, cz = Math.sin(a) * 0.032;
     const b = pos.length / 3;
     pos.push(-cx, -1, -cz, cx, -1, cz, -cx, 0, -cz, cx, 0, cz);
@@ -145,13 +150,13 @@ function flowerGeometry() {
     part.push(0, 0, 0, 0);
     idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
   }
-  const N = 4;
+  const N = lod === 0 ? 4 : lod === 1 ? 2 : 1;
   const b = pos.length / 3;
   // nod the blossom head gently forward (~34°) on its upright stem so petals face a low worm's eye
   const nod = 0.6, cn = Math.cos(nod), sn = Math.sin(nod);
   for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
     const x = i / N - 0.5, z = j / N - 0.5;
-    const y0 = (x * x + z * z) * 0.68 - 0.03;
+    const y0 = lod === 2 ? 0.05 : (x * x + z * z) * 0.68 - 0.03;
     pos.push(x, y0 * cn - z * sn, y0 * sn + z * cn);
     uv.push(x, z);
     part.push(1);
@@ -170,11 +175,16 @@ function flowerGeometry() {
 }
 
 /** A pixie cup, one unit tall: a thin stalk flaring into a goblet, open (the inside drawn too). uv.y: up 0..1. */
-function cupGeometry() {
+function cupGeometry(lod: 0 | 1 | 2 = 0) {
   const pts: THREE.Vector2[] = [];
-  const prof: [number, number][] = [[0.07, 0], [0.065, 0.3], [0.08, 0.5], [0.16, 0.7], [0.3, 0.88], [0.36, 0.97], [0.34, 1.0], [0.28, 0.96], [0.12, 0.86]];
+  const prof: [number, number][] = lod === 0
+    ? [[0.07, 0], [0.065, 0.3], [0.08, 0.5], [0.16, 0.7], [0.3, 0.88], [0.36, 0.97], [0.34, 1.0], [0.28, 0.96], [0.12, 0.86]]
+    : lod === 1
+      ? [[0.07, 0], [0.075, 0.48], [0.18, 0.72], [0.35, 0.96], [0.34, 1.0], [0.14, 0.86]]
+      : [[0.07, 0], [0.08, 0.52], [0.35, 0.98], [0.14, 0.86]];
+  const radial = lod === 0 ? 12 : lod === 1 ? 8 : 5;
   for (const [r, y] of prof) pts.push(new THREE.Vector2(r, y));
-  const g = new THREE.LatheGeometry(pts, 10);
+  const g = new THREE.LatheGeometry(pts, radial);
   return g;
 }
 
@@ -196,6 +206,140 @@ function lumpGeometry(seed: number, amount: number, flatBottom: boolean, detail 
   return g;
 }
 
+/** Build a standalone centered specimen of any floor flora/litter kind using the live floor geometry & shader. */
+export function buildPreviewFloorKind(
+  kind: FloorKind,
+  setup: (m: THREE.ShaderMaterial) => void,
+  opts: { seed?: number; variant?: number; count?: number; radius?: number; lod?: 0 | 1 | 2 } = {},
+) {
+  const r = mulberry32(opts.seed ?? 19);
+  const variant = opts.variant ?? 0;
+  const lod = THREE.MathUtils.clamp(opts.lod ?? 0, 0, 2) as 0 | 1 | 2;
+  const lumpDetail = ([12, 6, 3] as const)[lod];
+  const geo = kind === 'LEAF' ? leafGeometry(lod)
+    : kind === 'SORREL' ? sorrelGeometry(lod)
+    : kind === 'GRASS' ? grassGeometry(lod)
+    : kind === 'FLOWER' ? flowerGeometry(lod)
+    : kind === 'CUP' ? cupGeometry(lod)
+    : kind === 'CUSHION' ? lumpGeometry(41, 0.22, true, lumpDetail)
+    : lumpGeometry(43, 0.18, true, lumpDetail);
+  const mats: number[] = [];
+  const datas: number[] = [];
+  const mat4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  const push = (d: number[]) => { mats.push(...mat4.compose(p, q, s).elements); datas.push(...d); };
+
+  if (kind === 'GRASS') {
+    const n = opts.count ?? 42;
+    const rad = opts.radius ?? 0.14;
+    const tone = variant === 1 ? 0.08 : variant === 2 ? 0.55 : variant === 3 ? 0.92 : 0.35 + 0.4 * r();
+    for (let i = 0; i < n; i++) {
+      const a = r() * Math.PI * 2, d = Math.sqrt(r()) * rad;
+      const h = 0.12 + 0.18 * Math.pow(r(), 0.9);
+      const w = 0.0018 + 0.0022 * r();
+      p.set(Math.cos(a) * d, -0.004, Math.sin(a) * d);
+      q.setFromEuler(e.set((r() - 0.5) * 0.22, a + (r() - 0.5) * 1.0, (r() - 0.5) * 0.15, 'YXZ'));
+      s.set(w, h, h);
+      push([0.24 + 0.62 * r(), THREE.MathUtils.clamp(tone + (r() - 0.5) * 0.22, 0, 1), r(), r()]);
+    }
+  } else if (kind === 'FLOWER') {
+    const n = opts.count ?? 14;
+    const rad = opts.radius ?? 0.22;
+    const spPick = () => variant === 1 ? 0.2 : variant === 2 ? 0.58 : variant === 3 ? 0.78 : variant === 4 ? 0.94 : r();
+    for (let i = 0; i < n; i++) {
+      const a = r() * Math.PI * 2, d = i === 0 ? 0 : Math.sqrt(r()) * rad;
+      const sp = spPick();
+      const sz = (sp < 0.44 ? 0.032 : sp < 0.7 ? 0.029 : 0.026) * (0.85 + 0.35 * r());
+      const h = 0.10 + 0.10 * r() * (1 - 0.25 * d / Math.max(rad, 0.01));
+      p.set(Math.cos(a) * d, h, Math.sin(a) * d);
+      q.setFromEuler(e.set((r() - 0.5) * 0.35, r() * Math.PI * 2, (r() - 0.5) * 0.3, 'YXZ'));
+      s.set(sz, sz, sz);
+      push([(h + 0.008) / sz, sp, r(), r()]);
+    }
+  } else if (kind === 'SORREL') {
+    const n = opts.count ?? 30;
+    const rad = opts.radius ?? 0.22;
+    for (let i = 0; i < n; i++) {
+      const a = r() * Math.PI * 2, d = i === 0 ? 0 : Math.sqrt(r()) * rad;
+      const leaf = 0.02 + 0.014 * r();
+      const h = 0.07 + 0.065 * r() * (1 - 0.45 * d / Math.max(rad, 0.01));
+      p.set(Math.cos(a) * d, h, Math.sin(a) * d);
+      q.setFromEuler(e.set((r() - 0.5) * 0.38, r() * Math.PI * 2, (r() - 0.5) * 0.38, 'YXZ'));
+      s.set(leaf, leaf, leaf);
+      push([(h + 0.008) / leaf, r(), r(), r()]);
+    }
+  } else if (kind === 'CUP') {
+    const n = opts.count ?? 18;
+    const rad = opts.radius ?? 0.095;
+    for (let i = 0; i < n; i++) {
+      const a = r() * Math.PI * 2, d = i === 0 ? 0 : Math.sqrt(r()) * rad;
+      const red = variant === 1 ? 0 : variant === 2 ? 1 : (i % 3 === 0 ? 1 : 0);
+      const hgt = 0.036 + 0.03 * r();
+      p.set(Math.cos(a) * d, 0, Math.sin(a) * d);
+      q.setFromEuler(e.set((r() - 0.5) * 0.35, r() * Math.PI * 2, (r() - 0.5) * 0.35, 'YXZ'));
+      s.set(hgt * (0.82 + 0.36 * r()), hgt, hgt * (0.82 + 0.36 * r()));
+      push([red, r(), r(), r()]);
+    }
+  } else if (kind === 'CUSHION') {
+    const n = opts.count ?? 3;
+    const rad = opts.radius ?? 0.14;
+    for (let i = 0; i < n; i++) {
+      const a = (i / Math.max(1, n)) * Math.PI * 2 + r() * 0.7;
+      const d = i === 0 ? 0 : 0.08 + r() * rad;
+      const w = (i === 0 ? 0.17 : 0.11 + 0.08 * r());
+      const sy = w * (0.62 + 0.25 * r());
+      p.set(Math.cos(a) * d, sy * 0.16, Math.sin(a) * d);
+      q.setFromEuler(e.set(0, r() * Math.PI * 2, 0));
+      s.set(w, sy, w * (0.85 + 0.25 * r()));
+      push([r(), r(), r(), r()]);
+    }
+  } else if (kind === 'LEAF') {
+    const n = opts.count ?? 18;
+    const rad = opts.radius ?? 0.20;
+    for (let i = 0; i < n; i++) {
+      const a = r() * Math.PI * 2, d = i === 0 ? 0 : Math.sqrt(r()) * rad;
+      const edge = i > 0 && r() < 0.35;
+      p.set(Math.cos(a) * d, edge ? 0.015 : 0.008 + 0.008 * r(), Math.sin(a) * d);
+      const tilt = edge ? (r() < 0.5 ? -1 : 1) * (0.75 + 0.45 * r()) : (r() - 0.5) * 0.4;
+      q.setFromEuler(e.set(tilt, r() * Math.PI * 2, (r() - 0.5) * 0.4, 'YXZ'));
+      const sz = 0.048 + 0.032 * r();
+      s.set(sz * (0.76 + 0.12 * r()), sz, sz);
+      push([(r() - 0.3) * 0.35, r() * r(), r() < 0.25 ? r() : 0, r()]);
+    }
+  } else {
+    const n = opts.count ?? 1;
+    const rad = opts.radius ?? 0.18;
+    for (let i = 0; i < n; i++) {
+      const a = (i / Math.max(1, n)) * Math.PI * 2 + r() * 0.6;
+      const d = i === 0 ? 0 : 0.11 + r() * rad;
+      const w = i === 0 ? 0.24 : 0.10 + 0.12 * r();
+      const sy = w * (0.62 + 0.24 * r());
+      p.set(Math.cos(a) * d, sy * 0.22, Math.sin(a) * d);
+      q.setFromEuler(e.set((r() - 0.5) * 0.28, r() * Math.PI * 2, (r() - 0.5) * 0.28));
+      s.set(w * (0.9 + 0.35 * r()), sy, w * (0.85 + 0.35 * r()));
+      push([r(), r(), r(), r()]);
+    }
+  }
+
+  const count = mats.length / 16;
+  const iData = new THREE.InstancedBufferAttribute(new Float32Array(datas), 4);
+  geo.setAttribute('iData', iData);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader, fragmentShader, side: THREE.DoubleSide,
+    uniforms: { uFar: { value: 60 } },
+    defines: { [kind]: 1 },
+  });
+  setup(mat);
+  const mesh = new THREE.InstancedMesh(geo, mat, Math.max(1, count));
+  (mesh.instanceMatrix.array as Float32Array).set(mats);
+  mesh.count = count;
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.frustumCulled = false;
+  return {
+    mesh,
+    dispose() { geo.dispose(); mat.dispose(); mesh.dispose(); },
+  };
+}
+
 export class Floor {
   readonly root = new THREE.Group();
   readonly flora: THREE.Object3D[] = []; // grass and wildflowers (for debug toggle & skipping sub-texel shadow pass)
@@ -209,10 +353,13 @@ export class Floor {
   changed = false;
 
   constructor(setup: (m: THREE.ShaderMaterial) => void) {
+    const lods = [0, 1, 2] as const;
     const geos: Record<Kind, THREE.BufferGeometry[]> = {
-      LEAF: [leafGeometry()], SORREL: [sorrelGeometry()],
-      GRASS: [grassGeometry()], FLOWER: [flowerGeometry()],
-      CUP: [cupGeometry()],
+      LEAF: lods.map((l) => leafGeometry(l)),
+      SORREL: lods.map((l) => sorrelGeometry(l)),
+      GRASS: lods.map((l) => grassGeometry(l)),
+      FLOWER: lods.map((l) => flowerGeometry(l)),
+      CUP: lods.map((l) => cupGeometry(l)),
       CUSHION: LUMP_DETAIL.map((d) => lumpGeometry(41, 0.22, true, d)),
       STONE: LUMP_DETAIL.map((d) => lumpGeometry(43, 0.18, true, d)),
     };
@@ -260,6 +407,7 @@ export class Floor {
     const put = (kind: Kind, d: number[]) => { out[kind].m.push(...mat.compose(p, q, s).elements); out[kind].d.push(...d); };
     const cx = (ix + 0.5) * CELL, cz = (iz + 0.5) * CELL;
     const open = clearing(cx, cz);
+    const hz = hummockZone(cx, cz);
     // leaves: a few anywhere, many under a birch; some wedged on edge in the moss, where they show.
     // On a puddle, a fallen leaf floats flat on the surface or lies dark on the bed.
     const nl = Math.floor(2 + r() * 3 + 26 * birchNear(cx, cz) * (0.6 + 0.4 * r()));
@@ -298,14 +446,14 @@ export class Floor {
       if (kept > 0) cellSpots.push({ id: `sorrel:${ix},${iz}`, x: gx, y: mossTop(gx, gz) + 0.09, z: gz, name: 'Wood sorrel', latin: 'Oxalis acetosella', r: 0.14 });
     }
     // woodland grass: loose tufts of slender, wispy hair-grass & fine sedge rising above the moss (10–28 cm)
-    const tufts = r() < 0.58 + 0.22 * open ? 1 + (r() < 0.5 ? 1 : 0) : 0;
+    const tufts = r() < 0.58 + 0.22 * open + 0.24 * hz ? 1 + (r() < 0.5 + 0.25 * hz ? 1 : 0) : 0;
     for (let tf = 0; tf < tufts; tf++) {
       const gx = (ix + 0.15 + 0.7 * r()) * CELL, gz = (iz + 0.15 + 0.7 * r()) * CELL;
       const gPd = puddleAt(gx, gz);
       if (gPd && gPd.u < 1.03) continue;
-      // taller, lusher tufts near damp puddle rims and bright clearings
-      const lush = gPd && gPd.u < 1.38 ? 1.25 : 1 + 0.18 * open;
-      const tone = r(); // shared tint per tuft: deep woodland olive .. straw gold .. autumn russet
+      // taller, lusher tufts near damp puddle rims, bright clearings, and mossy hummock groves
+      const lush = gPd && gPd.u < 1.38 ? 1.25 : 1 + 0.18 * open + 0.14 * hz;
+      const tone = r() * (1 - 0.42 * hz); // fresher green-chartreuse hair-grass on mossy hummocks
       const n = 14 + Math.floor(r() * 14);
       for (let i = 0; i < n; i++) {
         const a = r() * Math.PI * 2, d = Math.sqrt(r()) * 0.15;

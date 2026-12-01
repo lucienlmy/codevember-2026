@@ -12,7 +12,7 @@ import { World, groundHeight, land, mossAt, puddleAt, type WorldHooks } from './
 import { Puddles } from './puddles';
 import { Props } from './props';
 import { Ferns } from './ferns';
-import { Trees, trunkFoot, trunkRadius, type Trunk } from './trees';
+import { Trees, TREE_RANGE, trunkFoot, trunkRadius, type Trunk } from './trees';
 import { makeDewMaterial } from './dew';
 import { makeAtmosPass, makeLensPass } from './post';
 import { Fungi, type FungusKind } from './fungi';
@@ -28,10 +28,12 @@ import { reference } from './reference';
 import { lookboard } from './lookboard';
 import { vegboard } from './vegboard';
 import { Oaks } from './oak';
+import { Pines } from './pine';
 import { Fungarium, type Species } from './fungarium';
 import { Pouch } from './pouch';
 import { Sound } from './sound';
 import { Ants } from './ants';
+import { Gnats } from './gnats';
 import { Squirrels, runSquirrelDebug } from './squirrels';
 import { Annotations } from './annotations';
 import { Minimap } from './minimap';
@@ -48,9 +50,12 @@ const BG = new THREE.Color(0x14100a);
 
 const canvas = document.querySelector<HTMLCanvasElement>('#c')!;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-// 1 on desktop; 0.85 starting (adaptive 0.75..0.95) on phones — ~20% fewer fragments than 0.95 while staying crisp. ?dpr= overrides.
+// High-res default ON on desktop (up to 1.5x Retina), OFF on mobile (0.85 adaptive 0.75..0.95). ?dpr= overrides.
 const fixedDpr = Number(params.get('dpr')) || 0;
-let curDpr = fixedDpr || (coarse ? 0.85 : 1);
+let highRes = !coarse;
+let dprLocked = !!fixedDpr;
+const dprForQuality = (hi: boolean) => fixedDpr || (hi ? Math.min(devicePixelRatio || 1, coarse ? 1.25 : 1.5) : (coarse ? 0.85 : 0.72));
+let curDpr = dprForQuality(highRes);
 renderer.setPixelRatio(Math.min(devicePixelRatio, curDpr));
 renderer.setClearColor(BG);
 
@@ -149,8 +154,11 @@ const world = new World(hooks, coarse);
 scene.add(world.root);
 
 // ---- small fungi, thrown or found, and the spores that make them
-const fungi = new Fungi(share, dewMaterial);
+const fungi = new Fungi(share);
 scene.add(fungi.group);
+// dancing woodland gnats in shady pockets under the canopy
+const gnats = new Gnats(share);
+scene.add(gnats.mesh);
 // the spore smoke is drawn after the atmosphere, in a scene of its own (see the render chain)
 const spores = new Spores(share);
 // a whoosh when you fling, a puff where it lands and where you sow
@@ -198,13 +206,56 @@ float n3(vec3 p) {
              mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z);
 }
 void main() {
-  vec3 N = normalize(vN);
+  vec3 N0 = normalize(vN);
   vec3 L = normalize(uLightDir);
-  // dark green carpet with patches of brown humus
-  vec3 base = mix(vec3(0.016, 0.03, 0.008), vec3(0.05, 0.03, 0.012), smoothstep(0.35, 0.65, n3(vWorldPos * 1.5)));
-  float sun = max(dot(N, L), 0.0) * mix(uShadowFloor, 1.0, canopyAt(vWorldPos));
-  vec3 c = base * (0.45 * skyTint(N, 1.0) + 2.2 * sun);
-  gl_FragColor = vec4(tonemap(grade(c)), 1.0);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+
+  // Multi-scale forest floor relief that stays visibly textured across 6..28 m (never smooth plastic hills)
+  float px = length(fwidth(vWorldPos.xz));
+  float midFade = 1.0 - smoothstep(0.12, 0.55, px);
+  float fineFade = 1.0 - smoothstep(0.05, 0.28, px);
+
+  float macro = n3(vWorldPos * 0.65 + vec3(2.3, 0.0, 4.1));
+  float hummock = n3(vWorldPos * 2.4 + vec3(7.1, 0.0, 1.9));
+  float tuft = mix(0.5, n3(vWorldPos * 6.5 + vec3(11.3, 0.0, 5.7)), midFade);
+  float grain = mix(0.5, n3(vWorldPos * 16.0 + vec3(3.7, 0.0, 8.3)), fineFade);
+  // Crisp mossy clump height + deep dark micro-crevices (simulates the shaded cavities of the 10-shell near moss!)
+  float clump = hummock * 0.48 + tuft * 0.34 + grain * 0.18;
+  float creviceAO = mix(0.32, 1.0, smoothstep(0.22, 0.74, clump));
+
+  // Strong bump normal from mossy pillows & tufts so sunlit slopes break up into bumpy woodland relief
+  float nx = (hummock - 0.5) * 0.45 + (tuft - 0.5) * 0.42 * midFade + (grain - 0.5) * 0.22 * fineFade;
+  float nz = (n3(vWorldPos * 2.4 + vec3(15.2, 0.0, 9.4)) - 0.5) * 0.45 + (n3(vWorldPos * 6.5 + vec3(4.1, 0.0, 13.8)) - 0.5) * 0.42 * midFade;
+  vec3 N = normalize(N0 + vec3(nx, 0.0, nz));
+  float ndv = max(dot(N, V), 0.0);
+
+  // Fade sharp canopy dapples softly into the fog so distant hills don't zebra-stripe
+  float camDist = distance(cameraPosition, vWorldPos);
+  float farCanopy = mix(canopyAt(vWorldPos), 0.36, smoothstep(5.0, 13.0, camDist));
+  float shadow = mix(uShadowFloor, 1.0, farCanopy);
+  float wrap = pow(max(dot(N, L) * 0.62 + 0.38, 0.0), 1.8) * shadow;
+  float sheen = pow(1.0 - ndv, 2.8) * 0.09 * creviceAO * mix(0.35, 1.0, shadow);
+
+  // Deep earthy Nordic forest-floor palette (darker & more olive-peat than raw shell tips so sunny hills never read neon)
+  vec3 deep = mix(vec3(0.005, 0.013, 0.003), vec3(0.008, 0.022, 0.005), smoothstep(0.30, 0.75, macro));
+  vec3 moss = mix(vec3(0.018, 0.052, 0.009), vec3(0.032, 0.066, 0.013), smoothstep(0.35, 0.78, hummock));
+  // Dark peat / pine-needle humus hollows & fallen autumn leaf speckles breaking up every sunny hillside
+  float humus = smoothstep(0.56, 0.82, n3(vWorldPos * 1.35 + vec3(11.0, 0.0, 6.4))) * (1.0 - smoothstep(0.32, 0.72, clump));
+  float leafSpeck = smoothstep(0.70, 0.88, n3(vWorldPos * 10.5 + vec3(9.2, 0.0, 2.7))) * 0.45 * midFade;
+  moss = mix(moss, vec3(0.075, 0.048, 0.014), leafSpeck);
+  deep = mix(deep, vec3(0.022, 0.014, 0.006), leafSpeck * 0.6);
+
+  vec3 velvet = mix(deep, moss, (0.06 + 0.78 * clump) * wrap) + moss * sheen;
+  velvet *= creviceAO;
+  vec3 humusCol = vec3(0.010, 0.008, 0.005) * (0.45 + 1.05 * wrap);
+  velvet = mix(velvet, humusCol, humus * 0.78);
+
+  velvet *= skyTint(N, 1.0 - 0.6 * wrap);
+  velvet += rimLight(N, V) * moss * 0.65 * creviceAO * rimShade(shadow);
+  // Subtle sunlit warmth only on raised mossy crests (never flooding the whole hillside!)
+  velvet += (moss * 0.75 + SUN_GLOW * moss * 0.65) * 0.16 * withSun(V, L) * sunCatch(vWorldPos, shadow) * clump * clump;
+
+  gl_FragColor = vec4(tonemap(grade(velvet)), 1.0);
   #include <colorspace_fragment>
 }
 `;
@@ -227,12 +278,15 @@ scene.add(puddles.root);
 // boulders grown over with the ground's moss
 const boulders = new Boulders(hooks);
 scene.add(boulders.root);
-// the crowns: spruce boughs and birch leaves on the trunks, the light coming down through them
-const foliage = new Foliage(share, lightDir);
+// the crowns: spruce boughs and birch leaves on the trunks within TREE_RANGE (beyond that, pure dark trunk silhouettes)
+const foliage = new Foliage(share, lightDir, { fadeFar: TREE_RANGE });
 scene.add(foliage.root);
 // old oaks in the clearings (a Blender model, loaded on its own)
 const oaks = new Oaks(share);
 scene.add(oaks.root);
+// sculptural curving Nordic Scots Pines (unified procedural trunk + dark twigs + domed cushions)
+const pines = new Pines(share);
+scene.add(pines.root);
 shellMat.uniforms.uCanopyMap.value = foliage.canopyMap;
 shellMat.uniforms.uCanopyBox.value = foliage.canopyBox;
 // wood ants on trails from a nest in the moss up the trunks
@@ -245,9 +299,9 @@ const squirrels = new Squirrels(share, {
 });
 scene.add(squirrels.root);
 
-// the floor beyond the chunks: a big plane under the moss following the hills, recentred as you go
+// the floor beyond the chunks: wide rolling terrain extending out past the far silhouette trunk ring (52 m)
 const farSegs = coarse ? 64 : 110;
-const farGeo = new THREE.PlaneGeometry(60, 60, farSegs, farSegs);
+const farGeo = new THREE.PlaneGeometry(108, 108, farSegs, farSegs);
 farGeo.rotateX(-Math.PI / 2);
 const farBase = Float32Array.from((farGeo.attributes.position as THREE.BufferAttribute).array as Float32Array);
 const farFloor = new THREE.Mesh(farGeo, farMat);
@@ -311,6 +365,7 @@ function renderShadow(centre: THREE.Vector3) {
   squirrels.forShadow(true);
   farFloor.visible = false;
   ants.mesh.visible = false; // too small to cast anything worth the map
+  gnats.mesh.visible = false;
   const puddlesVis = puddles.root.visible;
   puddles.root.visible = false; // water does not cast shadows
   renderer.setRenderTarget(shadowRT);
@@ -325,6 +380,7 @@ function renderShadow(centre: THREE.Vector3) {
   squirrels.forShadow(false);
   farFloor.visible = true;
   ants.mesh.visible = true;
+  gnats.mesh.visible = true;
   puddles.root.visible = puddlesVis;
   u.uDepthOnly.value = 0;
   u.uShadowMap.value = shadowRT.depthTexture;
@@ -417,6 +473,7 @@ function resize() {
   spores.setSize(px.x, px.y, camera.fov);
   dust.setSize(px.x, px.y, camera.fov);
   motes.setSize(px.x, px.y, camera.fov);
+  gnats.setSize(px.x, px.y, camera.fov);
   (dewMaterial as THREE.ShaderMaterial).uniforms.uPx.value = px.y / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
 }
 addEventListener('resize', resize);
@@ -514,8 +571,8 @@ muteButton.addEventListener('click', toggleMute);
 addEventListener('keydown', (e) => { if (e.code === 'KeyM' && !e.repeat) toggleMute(); });
 showMute();
 
-// botanical field-scanner annotations overlay (reticle toggle top right, or I, or ?scan)
-const annotations = new Annotations({ fungi, floor: floorBits, ferns, trees, oaks, boulders, puddles, squirrels, ants }, params.has('scan'));
+// botanical field-scanner annotations overlay (default ON; toggled via View options popover or I)
+const annotations = new Annotations({ fungi, floor: floorBits, ferns, trees, oaks, boulders, puddles, squirrels, ants }, !params.has('noscan'));
 const minimap = new Minimap({
   fungi, trees, oaks, boulders, puddles, squirrels,
   onTeleport: (wx, wz) => {
@@ -540,12 +597,54 @@ const minimap = new Minimap({
     if (wet > 0.4) puddles.splash(cx, cz, clock.elapsedTime, 1.0);
   },
 });
-const scanButton = document.querySelector<HTMLButtonElement>('.scan')!;
-const showScan = () => { scanButton.classList.toggle('on', annotations.enabled); scanButton.setAttribute('aria-pressed', String(annotations.enabled)); };
-const toggleScan = () => { annotations.toggle(); showScan(); };
-scanButton.addEventListener('click', () => { toggleScan(); scanButton.blur(); });
-addEventListener('keydown', (e) => { if (e.code === 'KeyI' && !e.repeat && !fungarium.isOpen) toggleScan(); });
-showScan();
+// top-right eye button + View options popover (species overlay, map, shortcuts, high-res)
+const viewButton = document.querySelector<HTMLButtonElement>('.viewbtn')!;
+const viewMenu = document.querySelector<HTMLElement>('.viewmenu')!;
+const viewSpecies = viewMenu.querySelector<HTMLInputElement>('input[data-view="species"]')!;
+const viewMap = viewMenu.querySelector<HTMLInputElement>('input[data-view="map"]')!;
+const viewShortcuts = viewMenu.querySelector<HTMLInputElement>('input[data-view="shortcuts"]')!;
+const viewHighRes = viewMenu.querySelector<HTMLInputElement>('input[data-view="highres"]')!;
+let viewOpen = false;
+let showMap = true;
+const setViewOpen = (on: boolean) => {
+  viewOpen = on;
+  viewMenu.classList.toggle('open', on);
+  viewButton.classList.toggle('on', on);
+  viewButton.setAttribute('aria-expanded', String(on));
+  if (on && helpOpen) showTouchHelp(false);
+};
+const syncViewInputs = () => {
+  viewSpecies.checked = annotations.enabled;
+  viewMap.checked = showMap;
+  viewShortcuts.checked = !document.body.classList.contains('hide-shortcuts');
+  viewHighRes.checked = highRes;
+};
+viewSpecies.addEventListener('change', () => { annotations.setEnabled(viewSpecies.checked); });
+viewMap.addEventListener('change', () => {
+  showMap = viewMap.checked;
+  document.body.classList.toggle('hide-map', !showMap);
+});
+viewShortcuts.addEventListener('change', () => {
+  document.body.classList.toggle('hide-shortcuts', !viewShortcuts.checked);
+});
+viewHighRes.addEventListener('change', () => {
+  highRes = viewHighRes.checked;
+  dprLocked = !!fixedDpr || (coarse && highRes);
+  curDpr = dprForQuality(highRes);
+  resize();
+});
+viewButton.addEventListener('pointerdown', (e) => e.stopPropagation());
+viewButton.addEventListener('click', (e) => { e.stopPropagation(); setViewOpen(!viewOpen); viewButton.blur(); });
+viewMenu.addEventListener('pointerdown', (e) => e.stopPropagation());
+viewMenu.addEventListener('click', (e) => e.stopPropagation());
+addEventListener('pointerdown', (e) => {
+  if (viewOpen && !viewMenu.contains(e.target as Node) && !viewButton.contains(e.target as Node)) setViewOpen(false);
+});
+addEventListener('keydown', (e) => {
+  if (e.code === 'KeyI' && !e.repeat && !fungarium.isOpen) { annotations.toggle(); syncViewInputs(); }
+  if (e.code === 'Escape' && viewOpen) { e.preventDefault(); setViewOpen(false); }
+});
+syncViewInputs();
 const touch = params.has('touch') || coarse;
 if (touch) document.body.classList.add('touch');
 
@@ -569,7 +668,7 @@ const controlsList = touch
      <li><kbd>Space</kbd>Jump</li>
      <li><kbd>C</kbd>Crouch</li>
      <li><kbd>F</kbd>Fungarium</li>
-     <li><kbd>I</kbd>Identify species</li>`;
+     <li><kbd>I</kbd>Species overlay</li>`;
 veil.innerHTML = `<div class="card">
   <button class="card-close" type="button" aria-label="Close controls"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
   ${headphones}
@@ -581,6 +680,7 @@ const foot = veil.querySelector('em')!;
 const closeBtn = veil.querySelector<HTMLButtonElement>('.card-close')!;
 const showTouchHelp = (on: boolean, first = false) => {
   helpOpen = on;
+  if (on && viewOpen) setViewOpen(false);
   if (on) foot.textContent = first ? 'Tap to begin' : '';
   veil.classList.toggle('open', on);
   helpButton.classList.toggle('on', on);
@@ -593,7 +693,136 @@ veil.addEventListener('click', (e) => { e.stopPropagation(); showTouchHelp(false
 addEventListener('keydown', (e) => {
   if (e.code === 'Escape' && helpOpen) { e.preventDefault(); showTouchHelp(false); }
 });
-addEventListener('keydown', (e) => { if (!fungarium.isOpen) keys.add(e.code); });
+// Saved camera spots in localStorage + clipboard JSON copy/recall:
+// - Alt+Shift+0..9 saves position + camera angle; Alt+0..9 recalls
+// - Cmd/Ctrl+Alt+C copies current position JSON to clipboard; Cmd/Ctrl+P recalls valid JSON from clipboard
+const SPOTS_KEY = 'codevember-16-spots';
+type SavedSpot = { x: number; y?: number; z: number; yaw?: number; pitch?: number; crouch?: number };
+const loadSpots = (): Record<string, SavedSpot> => {
+  try { return JSON.parse(localStorage.getItem(SPOTS_KEY) || '{}') || {}; } catch { return {}; }
+};
+const saveSpots = (spots: Record<string, SavedSpot>) => {
+  try { localStorage.setItem(SPOTS_KEY, JSON.stringify(spots)); } catch { /* private mode */ }
+};
+const spotToast = document.createElement('div');
+spotToast.className = 'spot-toast';
+document.body.appendChild(spotToast);
+let spotToastTimer = 0;
+const showSpotToast = (msg: string) => {
+  spotToast.textContent = msg;
+  spotToast.classList.add('show');
+  clearTimeout(spotToastTimer);
+  spotToastTimer = window.setTimeout(() => spotToast.classList.remove('show'), 1400);
+};
+const round4 = (n: number) => Math.round(n * 1e4) / 1e4;
+const currentSpot = (): SavedSpot => ({
+  x: round4(me.x), y: round4(me.y), z: round4(me.z),
+  yaw: round4(look.yaw), pitch: round4(look.pitch), crouch: round4(me.crouch),
+});
+const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const parseSpot = (raw: string): SavedSpot | null => {
+  try {
+    const o = JSON.parse(raw.trim());
+    if (!o || typeof o !== 'object' || !isFiniteNum(o.x) || !isFiniteNum(o.z)) return null;
+    const spot: SavedSpot = { x: o.x, z: o.z };
+    if (isFiniteNum(o.y)) spot.y = o.y;
+    if (isFiniteNum(o.yaw)) spot.yaw = o.yaw;
+    if (isFiniteNum(o.pitch)) spot.pitch = o.pitch;
+    if (isFiniteNum(o.crouch)) spot.crouch = THREE.MathUtils.clamp(o.crouch, 0, 1);
+    return spot;
+  } catch { return null; }
+};
+const applySpot = (s: SavedSpot) => {
+  me.climb = null;
+  me.hop = 0; me.vy = 0; me.speed = 0; me.side = 0; wheelFwd = 0;
+  me.x = s.x; me.z = s.z;
+  if (isFiniteNum(s.y)) {
+    me.y = s.y;
+  } else {
+    const g = groundHeight(s.x, s.z);
+    const pd = puddleAt(s.x, s.z);
+    const surf = Math.max(g + 0.055 * mossAt(s.x, g, s.z), pd && pd.u < 1 ? pd.puddle.y : -Infinity);
+    me.y = surf + 0.11;
+  }
+  me.crouch = s.crouch ?? 0;
+  if (isFiniteNum(s.yaw)) look.yaw = look.tYaw = s.yaw;
+  if (isFiniteNum(s.pitch)) look.pitch = look.tPitch = s.pitch;
+  shadowCentre.set(Infinity, 0, 0);
+  foliage.canopyDirty = true;
+};
+const copyText = async (text: string) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  }
+};
+const viewCopyPos = viewMenu.querySelector<HTMLButtonElement>('button[data-action="copy-pos"]')!;
+viewCopyPos.addEventListener('click', () => {
+  void copyText(JSON.stringify(currentSpot())).then((ok) => showSpotToast(ok ? 'Copied position · Paste anywhere to restore' : 'Copy failed'));
+  setViewOpen(false);
+  viewCopyPos.blur();
+});
+addEventListener('paste', (e) => {
+  if (fungarium.isOpen) return;
+  const t = e.target as HTMLElement | null;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+  const txt = e.clipboardData?.getData('text/plain');
+  if (!txt) return;
+  const s = parseSpot(txt);
+  if (!s) return;
+  e.preventDefault();
+  applySpot(s);
+  showSpotToast('Restored position');
+});
+addEventListener('keydown', (e) => {
+  if (e.repeat || fungarium.isOpen) return;
+  const cmd = e.metaKey || e.ctrlKey;
+  // Cmd/Ctrl + Alt + C: copy current position JSON to clipboard
+  if (cmd && e.altKey && !e.shiftKey && e.code === 'KeyC') {
+    e.preventDefault();
+    const json = JSON.stringify(currentSpot());
+    void copyText(json).then((ok) => showSpotToast(ok ? 'Copied position' : 'Copy failed'));
+    return;
+  }
+  // Cmd/Ctrl + P: read clipboard and recall if it contains valid position JSON
+  if (cmd && !e.altKey && !e.shiftKey && e.code === 'KeyP') {
+    e.preventDefault();
+    if (!navigator.clipboard?.readText) { showSpotToast('Clipboard unavailable'); return; }
+    void navigator.clipboard.readText().then((txt) => {
+      const s = parseSpot(txt);
+      if (!s) { showSpotToast('No valid position in clipboard'); return; }
+      applySpot(s);
+      showSpotToast('Recalled position');
+    }).catch(() => showSpotToast('Clipboard read denied'));
+    return;
+  }
+  if (!e.altKey || cmd) return;
+  const m = /^Digit(\d)$/.exec(e.code);
+  if (!m) return;
+  e.preventDefault();
+  const slot = m[1];
+  const spots = loadSpots();
+  if (e.shiftKey) {
+    spots[slot] = currentSpot();
+    saveSpots(spots);
+    showSpotToast(`Saved spot ${slot}`);
+  } else {
+    const s = spots[slot];
+    if (!s) { showSpotToast(`Spot ${slot} empty`); return; }
+    applySpot(s);
+    showSpotToast(`Spot ${slot}`);
+  }
+});
+addEventListener('keydown', (e) => { if (!fungarium.isOpen && !e.altKey && !e.metaKey && !e.ctrlKey) keys.add(e.code); });
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('blur', () => { keys.clear(); holding = false; down = false; });
 
@@ -782,8 +1011,20 @@ function alive(dt: number, walking: number) {
   };
 }
 
+let wheelFwd = 0;
+addEventListener('wheel', (e) => {
+  if (fungarium.isOpen || helpOpen || viewOpen) return;
+  if (Math.abs(e.deltaY) < 1) return;
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaY;
+  wheelFwd = THREE.MathUtils.clamp(wheelFwd - dy * 0.018, -1.4, 2.2);
+}, { passive: false });
+
 function crawl(dt: number) {
-  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') || (holding && !backing) || autoWalk ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') || (holding && backing) ? 0.5 : 0);
+  const keyFwd = (keys.has('KeyW') || keys.has('ArrowUp') || (holding && !backing) || autoWalk ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') || (holding && backing) ? 0.5 : 0);
+  const fwd = THREE.MathUtils.clamp(keyFwd + wheelFwd, -1.2, 2.2);
+  wheelFwd *= Math.exp(-dt * 7.5);
+  if (Math.abs(wheelFwd) < 0.005) wheelFwd = 0;
   const turn = (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) - (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0);
   // with the pointer locked the mouse turns, so A and D (and the side arrows) step sideways, as in a shooter
   const strafe = locked() && !me.climb ? -turn : 0;
@@ -913,6 +1154,7 @@ while (world.update(me.x, me.z, 0, -1, 64) > 0);
 for (let i = 0; i < 200 && props.update(me.x, me.z); i++);
 for (let i = 0; i < 200 && ferns.update(me.x, me.z); i++);
 trees.update(me.x, me.z);
+pines.update(trees.trunks, me.x, me.z);
 for (let i = 0; i < 300 && floorBits.update(me.x, me.z); i++);
 puddles.update(me.x, me.z);
 for (let i = 0; i < 40 && boulders.update(me.x, me.z); i++);
@@ -927,7 +1169,7 @@ const sunScreen = new THREE.Vector3();
 const camDir = new THREE.Vector3();
 let focus = 1;
 // dev: tuning handles in the console
-if (import.meta.env.DEV) Object.assign(window, { renderShadow, foliage, oaks, boulders, floorBits, puddles, squirrels, sound, forest, trees, ants, ferns, props, fungi, fungarium, spores, throwAt, shellMat, lensMat, atmosMat, camera, aoPass, lens, atmos, beautyRT, scene, renderer, composer, world, me, look });
+if (import.meta.env.DEV) Object.assign(window, { renderShadow, foliage, oaks, pines, boulders, floorBits, puddles, squirrels, sound, forest, trees, ants, ferns, props, fungi, fungarium, spores, throwAt, shellMat, lensMat, atmosMat, camera, aoPass, lens, atmos, beautyRT, scene, renderer, composer, world, me, look });
 // loading (as day 12's ink drawing): the splash, a card in the middle, over the forest drawn as a golden wire mesh
 // (everything in its plain geometry, the moss's shells one sheet). Once the models are in and the picture's
 // shaders compiled, and the card has been up two seconds and a half, the card goes and the picture fades in over
@@ -976,8 +1218,9 @@ function drawWire() {
 if (params.has('debug')) lookboard({ lens: lensMat, atmos: atmosMat, focus: focusHold, sun: { deg: THREE.MathUtils.radToDeg(SUN_UP), set: setSunHeight }, canopy: { canvas: foliage.canopyCanvas, box: foliage.canopyBox, camera, light: lightDir } });
 // the vegetation panel: each kind taken away to see what it does
 if (params.has('debug')) vegboard([
-  { name: 'pine, spruce trunks', objects: trees.levels },
-  { name: 'pine, spruce boughs', objects: [foliage.boughs, foliage.model] },
+  { name: 'spruce trunks', objects: trees.levels },
+  { name: 'spruce boughs', objects: [foliage.boughs, foliage.model] },
+  { name: 'scots pines', objects: [pines.root] },
   { name: 'birch trunks', objects: trees.birches },
   { name: 'birch leaves', objects: [foliage.leaves] },
   { name: 'oaks', objects: [oaks.root] },
@@ -1034,7 +1277,6 @@ const fpsEl = showPerf ? (() => {
   renderer.info.autoReset = false;
   return el;
 })() : null;
-let dprLocked = !!fixedDpr;
 let peakEl: HTMLElement | null = null;
 if (bench) {
   // Touch-friendly A/B profiler bar to isolate the exact bottleneck live on a phone
@@ -1136,6 +1378,7 @@ renderer.setAnimationLoop(() => {
   spores.update(dt, clock.elapsedTime);
   dust.update(groundHeight(me.x, me.z));
   motes.update(groundHeight(me.x, me.z));
+  gnats.update(me.x, me.z);
   // On phones, budget at most ONE heavy streaming/shadow build per frame so walking never stacks multiple stalls
   let busy = false;
   const t0 = performance.now();
@@ -1155,6 +1398,7 @@ renderer.setAnimationLoop(() => {
     tfn = performance.now() - tf0;
   }
   trees.update(me.x, me.z);
+pines.update(trees.trunks, me.x, me.z);
   oaks.update(me.x, me.z);
   foliage.update(trees.trunks, camera.position);
   let tfl = 0;
@@ -1243,7 +1487,7 @@ renderer.setAnimationLoop(() => {
   const tRnd = performance.now() - tr0;
   if (!fungarium.isOpen && !document.body.classList.contains('clean')) {
     annotations.update(dt, camera);
-    minimap.update(me.x, me.z, look.yaw, camera.fov, clock.elapsedTime);
+    if (showMap) minimap.update(me.x, me.z, look.yaw, camera.fov, clock.elapsedTime);
   }
   const ta0 = performance.now();
   forest.update(dt);
