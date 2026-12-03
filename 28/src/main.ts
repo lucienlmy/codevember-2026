@@ -10,6 +10,10 @@ import { makeHive, lightOn, type Hive } from './hive';
 import { makePost, gpuMs } from './post';
 import { noiseTexture } from './noise';
 import { makeBuzz } from './buzz';
+import { makeFloaters } from './floaters';
+import { makeField, FIELD, wobble } from './field';
+import { makeLabels, type Labels } from './labels';
+import { makeFlowers, seeded, meadowSpecies, complete, LAYOUT, FLOWER_LOD, flowerCull, flowerTime, flowerCam, flowerPaper, flowerPaperDrawn, MEADOW, SAVED, SAVED_V, type Saved, type Species } from './flowers';
 
 const query = new URLSearchParams(location.search);
 // The hive is where it lands: 2000 bees on a ball (hive.ts), ?hive=N for another number. ?detail is the one bee on its bench.
@@ -18,17 +22,92 @@ const crowd = query.has('detail') ? 0 : Number(query.get('hive')) || 1000;
 const TURN = Number(query.get('turn') ?? (crowd === 1 ? 0 : 0.5)); // (one bee, for looking at, holds still)
 // What the post chain does, live (the `post` section of the bench; ?dof=, ?ssao=, ?look=, ?debug= are where they start)
 const tune = {
-  dof: Number(query.get('dof') ?? (crowd ? 4 : 0)), // blur away from the focus, 0 none
+  dof: Number(query.get('dof') ?? (crowd ? 1 : 0)), // blur away from the focus, 0 none
   ssao: Number(query.get('ssao') ?? (crowd ? 1.8 : 0)), // dark in creases
-  look: Number(query.get('look') ?? (crowd ? 1 : 0)), // the colour grade, bloom and vignette
-  focus: 0, // cm, moved from where it is (the bees' backs): plus further from the camera
+  look: Number(query.get('look') ?? (crowd ? 0.2 : 0)), // the colour grade, bloom and vignette (half what it was: less is more)
+  focus: 0, // cm, moved from where it is (the bees' backs on the ball): plus further from the camera (the hive too: the ball and its bees always sharp)
   dim: crowd > 1 && query.has('dark') ? 1 : 0, // how dark what is far from the hive goes (only in the warm dark room)
   debug: Number(query.get('debug')) || 0, // 0 the picture, 1 how much each pixel blurs, 2 how far it is
 };
 const balls = Math.max(1, Math.min(2, Math.floor(Number(query.get('balls') ?? 1)) || 1)); // ?balls=2: two balls, one inside the other (one is the default)
 let hive: Hive | undefined;
-// ---- the hum (buzz.ts): a browser lets a page make sound only after a touch, so the first touch on the scene, or the
-// button, starts it; the button and the m key then switch it. ?mute starts it off.
+// the field notes on the bees (labels.ts): on as the page opens (?notes=0 off), the button top right or i switches
+// them; none in the dance nor in the field, nor with ?clean
+let notes: Labels | undefined, notesOn = query.get('notes') !== '0';
+let meadow: ReturnType<typeof makeFlowers> | undefined; // (the flowers round the hive, that the foragers fly out to)
+let meadowSaved: Saved | undefined; // (in dev, what the flower lab saved, if it did: its seed, species and layout)
+let meadowRadii = Number(query.get('meadow')) || MEADOW; // (?meadow=: so many radii of the ball out)
+if (query.has('flowerlod')) FLOWER_LOD.px = Number(query.get('flowerlod')); // (?flowerlod=N: whole from N px tall, 0 all whole)
+if (query.get('cull') === '0') flowerCull.value = 0; // (?cull=0: every flower drawn, those behind the camera too)
+/** the meadow's species as tuned on the panel (?debug): each one's stem, flowers and how many of it, times as set,
+ * and whether it is alone (solo) or gone (mute; both only shown, the meadow the same) */
+type Tweak = { stem: number; size: number; amount: number; solo: boolean; mute: boolean };
+const untweaked = (): Tweak => ({ stem: 1, size: 1, amount: 1, solo: false, mute: false });
+let tweaks: Tweak[] = [];
+const meadowBase = () => (meadowSaved?.species ?? meadowSpecies()).map(complete);
+const meadowSeed = () => meadowSaved?.seed ?? (Number(query.get('flowerseed')) || 7);
+/** a species as tuned: what it would be set to (to copy into the known ones) */
+const tuned = (sp: Species, t: Tweak = untweaked()): Species =>
+  ({ ...sp, height: +(sp.height * t.stem).toFixed(2), size: +(sp.size * t.size).toFixed(2), common: +(sp.common * t.amount).toFixed(2) });
+/** each species' meshes shown as the panel says: the soloed ones alone, if any are; else all but the muted */
+function showSpecies() {
+  if (!meadow) return;
+  const solo = tweaks.some((t) => t.solo);
+  for (const m of meadow.group.children) {
+    const t = tweaks[m.userData.kind];
+    if (t) m.visible = solo ? t.solo : !t.mute;
+  }
+}
+/** the meadow round the hive, `radii` of its ball out, made again when the panel moves it (the same seed: the same
+ * plants, so a bee flying to one still finds it), shown and worked as the one before was */
+function plantMeadow(radii: number) {
+  if (!hive) return;
+  const base = meadowBase();
+  if (tweaks.length !== base.length) tweaks = base.map(untweaked);
+  const shown = meadow ? meadow.group.visible : !demo, working = meadow ? hive.view.forage === meadow : !demo;
+  if (meadow) {
+    hive.group.remove(meadow.group);
+    meadow.group.traverse((o) => { if (o instanceof THREE.Mesh) o.geometry.dispose(), (o.material as THREE.Material).dispose(); });
+  }
+  meadowRadii = radii;
+  meadow = makeFlowers(hive.radius * radii, seeded(meadowSeed()), base.map((sp, i) => tuned(sp, tweaks[i])), meadowSaved?.layout);
+  hive.group.add(meadow.group);
+  meadow.group.visible = shown;
+  showSpecies();
+  if (working) hive.view.forage = meadow;
+}
+// ---- the field (field.ts): the meadow unwrapped, flat and endless, flown over. g goes there and back, ?field opens there.
+// Made the first time it is asked for, from the meadow's species as they are; the hive holds still while it is shown
+// (its clock and the camera's place kept, so coming back is to where it was left)
+let field: ReturnType<typeof makeField> | undefined, fieldFocus = 10;
+const FIELD_BLUR = Number(query.get('blur') ?? 0.05); // (the field's motion blur: s the shutter is open, a twentieth; ?blur=0 none)
+const FIELD_SKY = new THREE.Color(query.has('sky') ? `#${query.get('sky')}` : FIELD.sky); // (the field's sky, ?sky=ffffff another)
+const fieldWas = { pos: new THREE.Vector3(), quat: new THREE.Quaternion(), fov: 30, far: 200 };
+function setField(on: boolean) {
+  if (!hive || demo) return;
+  if (on && !field) {
+    field = makeField(scene.environment, hive.radius * meadowRadii, meadowBase().map((sp, i) => tuned(sp, tweaks[i])), meadowSeed(), meadowSaved?.layout);
+    field.hand(canvas);
+  }
+  if (!field || field.on.value === on) return;
+  field.on.value = on;
+  controls.enabled = !on;
+  if (on) {
+    if (openOn) endOpening(false);
+    fieldWas.pos.copy(camera.position), fieldWas.quat.copy(camera.quaternion), (fieldWas.fov = camera.fov), (fieldWas.far = camera.far);
+    (camera.fov = FIELD.fov), (camera.far = FIELD.tile);
+  } else {
+    camera.position.copy(fieldWas.pos), camera.quaternion.copy(fieldWas.quat), (camera.fov = fieldWas.fov), (camera.far = fieldWas.far);
+  }
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'KeyG' && !(e.target instanceof HTMLInputElement) && !e.metaKey && !e.ctrlKey) setField(!field?.on.value);
+});
+// ---- the hum (buzz.ts): a browser lets a page make sound only after a touch, so the page opens on a frosted card in
+// the middle, BEES MAKE SOUND (as day 25's), and the tap that takes it away starts it; any other first touch on the
+// scene does too. The round button top right (a speaker, struck through when off) and the m key then switch it.
+// ?mute starts it off, with no card; ?clean, ?nocard and a script driving the page get none either.
 const buzz = crowd ? makeBuzz() : undefined;
 // The demo (the dance to the song, about/script.md) is hidden: ↑ ↑ ↓ ↓ ← → ← → B A starts it, from the top, with
 // its song. ?demo (or ?at=N, to look at a part of it) starts it at once, on the page's clock until a touch starts the song.
@@ -36,9 +115,17 @@ let demo = !!crowd && (query.has('demo') || query.has('at'));
 let saySound = () => {};
 if (buzz) {
   buzz.muted = query.has('mute');
+  const SPEAKER = '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/>', WAVES = '<path d="M15.5 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/>';
   const sound = document.createElement('button');
+  sound.type = 'button';
   sound.className = 'sound';
-  const say = () => (sound.textContent = buzz.started && !buzz.muted ? 'sound: on' : 'sound: off');
+  sound.title = 'Sound on or off (m)';
+  const say = () => {
+    const on = buzz.started && !buzz.muted;
+    sound.classList.toggle('off', !on);
+    sound.setAttribute('aria-pressed', String(on));
+    sound.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SPEAKER}${on ? WAVES : '<path d="M16 9.5l5 5M21 9.5l-5 5"/>'}</svg>`;
+  };
   const toggle = () => {
     if (!buzz.started) buzz.muted = false;
     else buzz.muted = !buzz.muted;
@@ -49,6 +136,30 @@ if (buzz) {
   saySound = say;
   say();
   document.body.append(sound);
+  if (!buzz.muted && !query.has('clean') && !query.has('nocard') && !navigator.webdriver) {
+    const card = document.createElement('div');
+    card.className = 'soundcard';
+    card.innerHTML = `<div class="card"><svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SPEAKER}${WAVES}</svg><b>Bees make sound</b><i lang="ja">サウンドオンで体験</i><span class="choose"><button type="button" class="ok">OK</button><button type="button" class="hush">Mute</button></span></div>`;
+    // OK (or a tap on the card, or a key) starts the hum, being a press; Mute (or Esc) leaves it off. Either does nothing else
+    const lift = (on: boolean) => {
+      if (card.classList.contains('gone')) return;
+      card.classList.add('gone');
+      window.removeEventListener('keydown', key);
+      window.setTimeout(() => card.remove(), 500);
+      buzz.muted = !on;
+      if (on) {
+        if (demo) buzz.song();
+        buzz.start();
+      }
+      say();
+    };
+    const key = (e: KeyboardEvent) => lift(e.key !== 'Escape');
+    card.addEventListener('pointerdown', (e) => e.stopPropagation());
+    card.addEventListener('pointerup', (e) => e.stopPropagation());
+    card.addEventListener('click', (e) => lift(!(e.target as Element).closest('.hush')));
+    window.addEventListener('keydown', key);
+    document.body.append(card);
+  }
   const first = (e: Event) => {
     if ((e.target as Element | null)?.closest?.('.sound')) return;
     window.removeEventListener('pointerdown', first);
@@ -109,6 +220,7 @@ controls.maxDistance = 100; // far enough to see the coat thin out (the level of
 // the bench's slider, which goes in these steps so two sizes are easily held against each other.
 let HOME = camera.position.distanceTo(controls.target);
 const SCALES = [1, 0.75, 0.5, 0.35, 0.25, 0.15, 0.1, 0.05];
+let nearest = 0; // (the nearest the wheel takes the camera to the hive, cm; a camera put nearer by a script stays there)
 let home = HOME; // the distance that is scale 1: as the page opens, or where a reference's photographer stood
 function seen(scale: number) {
   camera.position.sub(controls.target).setLength(home / scale).add(controls.target);
@@ -469,6 +581,7 @@ function tuftSheet() {
 const HAIR = { length: 0.12, plush: 2600, fine: 1800, tufts: 1500 }; // cm at _FUR 1 in plush; hairs, and tufts, per cm2
 const hairs: { mesh: THREE.Mesh; names: string[]; strands: number }[] = [];
 const PER = 18; // indices to a strand: three bits, two triangles each
+const PIC_FACE = ['0.3', '0.55']; // (a strand over a picture: all there where its skin is this square on to the camera, and gone by this)
 
 // ---- the level of detail ---------------------------------------------------------------------------------------------------
 // The bee is seldom seen as large as the bench shows it, and a hair thinner than a pixel is only noise. So by how
@@ -623,6 +736,90 @@ function plushFirst(g: THREE.BufferGeometry) {
   g.addGroup(plush.length, rest.length, 1);
 }
 
+// ---- the halo ------------------------------------------------------------------------------------------------------------
+// A bee of the crowd has its plush painted on (plushGround) and a few short shells, which from above read as a smooth
+// ring round the bare back: a hero's plush, the same bee taken out of the crowd, stands out round the thorax as a
+// ragged fringe. So each low bee wears a halo, an impostor of that fringe: a card always square on to the camera, at
+// the thorax, a picture of a ring of hairs (haloPicture) with nothing in its middle, so the bare back shows through.
+// It is drawn a little in front of the thorax's middle (HALO.front, in its radius), over the slope of the plush and
+// out past the outline, and lit as the bee's back is. Only on a bee nearly as large as a hero (HALO.at), where one
+// becomes the other; it goes as a hero's hairs come, grain by grain.
+// (in the thorax's radius: how far towards the camera, how far out the hairs reach; their roots, of the reach. at: it
+// comes in between these pixels to a cm (the crowd's are by size alone), under the 300 a hero is made at by default
+// (600 / quality): further off the shells read as plush well enough, and a card would be a hat)
+const HALO = { front: 0.75, reach: 1.6, inner: 0.38, at: [190, 280] as [number, number], down: ['0.72', '0.9'] }; // (down: how square on to its back the camera looks, from none of it to all)
+function haloPicture() {
+  const W = 512, rand = prng(4411), paint = sheet(W, W), c = W / 2;
+  // in tufts, as the plush grows: each a few dozen hairs from round one place drawing together to a tip, of its own
+  // length (so the outline is ragged) and tone; the shortest first, so the long ones lie over them
+  const tufts = Array.from({ length: 260 }, () => ({ a: rand() * Math.PI * 2, reach: 0.7 + 0.2 * rand() + 0.1 * rand() * rand(), tone: 0.84 + 0.16 * rand() }));
+  tufts.sort((p, q) => p.reach - q.reach);
+  for (const t of tufts) {
+    const tip = t.a + (rand() - 0.5) * 0.08, hairs = 18 + Math.floor(rand() * 14);
+    for (let i = 0; i < hairs; i++) {
+      const a = t.a + (rand() - 0.5) * 0.16, from = c * (HALO.inner + rand() * 0.12), to = c * t.reach * (0.82 + 0.18 * rand());
+      const end = tip + (a - t.a) * 0.7, grey = Math.round(255 * t.tone * (0.8 + 0.2 * rand()));
+      const x0 = c + Math.cos(a) * from, y0 = c + Math.sin(a) * from, x1 = c + Math.cos(end) * to, y1 = c + Math.sin(end) * to;
+      const along = paint.createLinearGradient(x0, y0, x1, y1);
+      along.addColorStop(0, ROOT);
+      along.addColorStop(0.55, `rgb(${grey}, ${grey}, ${grey})`);
+      sliver(paint, x0, y0, x1, y1, (rand() - 0.5) * 8, 1.1 + rand() * 1.2, along);
+    }
+  }
+  return asTexture(paint);
+}
+/** the halo's material: the thorax's middle and radius (bee cm) and the tone of its plush, from the low body */
+function haloMaterial(skin: THREE.BufferGeometry) {
+  const pos = skin.getAttribute('position'), uv = skin.getAttribute('uv'), tone = skin.getAttribute('_furcol'), soft = skin.getAttribute('_soft');
+  const box = new THREE.Box3(), p = new THREE.Vector3(), mean = new THREE.Vector3();
+  let n = 0;
+  for (let i = 0; i < pos.count; i++) {
+    if (uv.getX(i) < 1.5 || uv.getX(i) > 2.5) continue; // (the thorax: the file's uv)
+    box.expandByPoint(p.fromBufferAttribute(pos, i));
+    if (soft.getX(i) > 0.3) mean.add(p.fromBufferAttribute(tone, i)), n++;
+  }
+  const centre = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3());
+  const radius = Math.max(size.x, size.y, size.z) / 2;
+  const mat = new THREE.MeshStandardMaterial({ map: haloPicture(), color: new THREE.Color().setRGB(mean.x / n, mean.y / n, mean.z / n), roughness: 0.85, alphaTest: 0.5, alphaToCoverage: FLUFF <= 0 });
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { uCentre: { value: centre }, uReach: { value: radius * HALO.reach }, uFront: { value: radius * HALO.front }, uGrade: grade, uGlow: glow });
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aShow;\nuniform vec3 uCentre;\nuniform float uReach, uFront;\nvarying float vShow, vDown;\nvarying vec3 vBack;')
+      .replace('#include <project_vertex>', `
+        vShow = aShow;
+        vBack = normalize((modelViewMatrix * instanceMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz); // (the bee's up: lit as its back is)
+        // square on to the camera at the thorax, brought towards it, turned the way the bee faces (not by its instance:
+        // that is its place in the bucket, which changes as bees come and go, and the picture would spin)
+        vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(uCentre, 1.0);
+        float scale = length(instanceMatrix[0].xyz), dist = length(mvPosition.xyz);
+        float k = max(dist - uFront * scale, 0.01) / dist;
+        vec2 ahead = (modelViewMatrix * instanceMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xy;
+        ahead = dot(ahead, ahead) > 1e-8 ? normalize(ahead) : vec2(0.0, 1.0);
+        vec2 xy = mat2(ahead.y, -ahead.x, ahead.x, ahead.y) * position.xy;
+        mvPosition.xyz *= k;
+        // only looked down on: seen at a slant the plush is the shells' as well as the hairs', and a card is a hat
+        float down = smoothstep(${HALO.down[0]}, ${HALO.down[1]}, dot(vBack, normalize(-mvPosition.xyz)));
+        mvPosition.xy += xy * uReach * scale * k * step(0.001, down);
+        vDown = down;
+        gl_Position = projectionMatrix * mvPosition;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>${GRADE}\nvarying float vShow, vDown;\nvarying vec3 vBack;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        if (fract(sin(dot(floor(vMapUv * 256.0), vec2(12.9898, 78.233))) * 43758.5453) > vShow) discard; // (as a hero's hairs come it goes, grain by grain)
+        {
+          // at a slant its hairs are shorter, from the tip, to none (each its own: the outline stays ragged)
+          vec2 d = vMapUv - 0.5;
+          float jag = fract(sin(floor((atan(d.y, d.x) + 3.1416) * 40.0) * 78.233) * 43758.5453);
+          if (length(d) * 2.0 > mix(${HALO.inner}, 1.15, vDown) * (0.85 + 0.3 * jag)) discard;
+        }
+        diffuseColor.rgb = beeGrade(diffuseColor.rgb);`)
+      .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal = normalize(mix(normalize(vBack), vec3(0.0, 0.0, 1.0), 0.3));')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * 0.14 * beeSelf();')
+      .replace('#include <dithering_fragment>', FLUFF > 0 ? '#include <dithering_fragment>\ngl_FragColor.a = 2.0;' : '#include <dithering_fragment>');
+  };
+  return mat;
+}
+
 let cheapEye: THREE.Material | undefined;
 let cheapBody: THREE.Material | undefined; // (the chitin without its fine noise, for the sparser levels of a crowd)
 /** showCol: the column of a shell's row that says how much of its coat is drawn (the hive's, fading a bee's coat), or -1 */
@@ -716,7 +913,7 @@ function hairOn(skin: THREE.Mesh) {
   const g = skin.geometry;
   const index = g.index!.array, pos = g.getAttribute('position'), nor = g.getAttribute('normal');
   const furA = g.getAttribute('_fur'), softA = g.getAttribute('_soft'), toneA = g.getAttribute('_furcol'), combA = g.getAttribute('_comb');
-  const aoA = g.getAttribute('_ao');
+  const aoA = g.getAttribute('_ao'), uvA = g.getAttribute('uv');
   const morphs = g.morphAttributes.position as THREE.BufferAttribute[];
   const targetNames = Object.keys(skin.morphTargetDictionary!);
   let seed = 28;
@@ -737,7 +934,7 @@ function hairOn(skin: THREE.Mesh) {
     for (let i = 0; i < m.count; i++) if (Math.abs(m.getX(i)) + Math.abs(m.getY(i)) + Math.abs(m.getZ(i)) > 1e-6) moved[i].push(k);
   });
 
-  type Group = { tuft: boolean; targets: number[]; pos: number[]; nor: number[]; col: number[]; uv: number[]; out: number[]; idx: number[]; morph: number[][] };
+  type Group = { tuft: boolean; targets: number[]; pos: number[]; nor: number[]; col: number[]; uv: number[]; out: number[]; pic: number[]; idx: number[]; morph: number[][] };
   const groups = new Map<string, Group>();
   const v = (a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, i: number) => new THREE.Vector3().fromBufferAttribute(a, i);
   const mix3 = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, u: number, w: number) =>
@@ -764,7 +961,7 @@ function hairOn(skin: THREE.Mesh) {
     const targets = [...new Set([...moved[ia], ...moved[ib], ...moved[ic]])].sort((a, b) => a - b);
     const groupOf = (tuft: boolean) => {
       const key = (tuft ? 't' : 'h') + targets.join(',');
-      if (!groups.has(key)) groups.set(key, { tuft, targets, pos: [], nor: [], col: [], uv: [], out: [], idx: [], morph: targets.map(() => []) });
+      if (!groups.has(key)) groups.set(key, { tuft, targets, pos: [], nor: [], col: [], uv: [], out: [], pic: [], idx: [], morph: targets.map(() => []) });
       return groups.get(key)!;
     };
     // what each of its targets does to this triangle: where its first corner goes, and how the rest turns about it
@@ -775,6 +972,7 @@ function hairOn(skin: THREE.Mesh) {
     });
     const nA = v(nor, ia), nB = v(nor, ib), nC = v(nor, ic), cA = v(combA, ia), cB = v(combA, ib), cC = v(combA, ic);
     const tA = v(toneA, ia), tB = v(toneA, ib), tC = v(toneA, ic);
+    const plateX = (uvA.getX(ia) + uvA.getX(ib) + uvA.getX(ic)) / 3, pictured = plateX > 0.5 && plateX < 1.5 ? 1 : 0; // (the file's uv: the abdomen's plates)
 
     for (let s = 0; s < hairCount + tuftCount; s++) {
       const tuft = s >= hairCount, group = groupOf(tuft);
@@ -825,6 +1023,7 @@ function hairOn(skin: THREE.Mesh) {
           const p = pts[i].clone().addScaledVector(out, sgn);
           group.pos.push(p.x, p.y, p.z);
           group.out.push(out.x * sgn, out.y * sgn, out.z * sgn);
+          group.pic.push(pictured);
           group.nor.push(lit.x, lit.y, lit.z);
           const sky = THREE.MathUtils.lerp(aoHere, 1, 0.6 * t) * THREE.MathUtils.lerp(ring, 1, t); // its tip sees more light than its root
           group.col.push(cr * sky, cg * sky, cb * sky);
@@ -841,13 +1040,26 @@ function hairOn(skin: THREE.Mesh) {
 
   // a hair is lit the same from either side, and light gets in among them from all round
   // and it can be drawn wider than it was grown (uWide): from far there are fewer of them, each covering more
+  // On the abdomen the coat is a picture (abdomenCoat, an impostor the chitin wears, a hero and the crowd alike), so
+  // the strands there are only for the outline: one goes (drawn no wider than nothing) as the skin it grows from turns
+  // to face the camera. From above a hero's abdomen is then the crowd's, and a bee taken out of the crowd or put back
+  // does not change there but at its edge. (Not the thorax: its plush is seen at a slant all round the bare back, and
+  // hiding what faces the camera leaves only a flat patch behind it. A crowd only: the one bee on its bench is seen
+  // close, and keeps them.)
   const bothSides = (wide: { value: number }) => (shader: THREE.WebGLProgramParametersWithUniforms) => {
     shader.uniforms.uWide = wide;
+    shader.uniforms.uPicture = { value: crowd ? 1 : 0 }; // (the one bee on its bench keeps them all: it is seen close)
     shader.uniforms.uGrade = grade;
     shader.uniforms.uGlow = glow;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 aOut;\nuniform float uWide;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += aOut * (uWide - 1.0);');
+      .replace('#include <common>', '#include <common>\nattribute vec3 aOut;\nattribute float aPic;\nuniform float uWide, uPicture;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        float picShown = 1.0;
+        if (aPic > 0.5 && uPicture > 0.5) {
+          vec3 toEye = normalize(-(modelViewMatrix * vec4(position, 1.0)).xyz);
+          picShown = 1.0 - smoothstep(${PIC_FACE[0]}, ${PIC_FACE[1]}, abs(dot(normalize(transformedNormal), toEye)));
+        }
+        transformed += aOut * (uWide * picShown - 1.0);`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>${GRADE}`)
       .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = beeGrade(diffuseColor.rgb);')
@@ -868,6 +1080,7 @@ function hairOn(skin: THREE.Mesh) {
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(group.nor, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(group.col, 3));
     geo.setAttribute('aOut', new THREE.Float32BufferAttribute(group.out, 3));
+    geo.setAttribute('aPic', new THREE.Float32BufferAttribute(group.pic, 1));
     if (group.tuft) geo.setAttribute('uv', new THREE.Float32BufferAttribute(group.uv, 2));
     // in no order: then drawing only the first so many of them thins the coat evenly (the level of detail does)
     const idx = new Uint32Array(group.idx), strands = idx.length / PER, one = new Uint32Array(PER);
@@ -1109,7 +1322,7 @@ new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}${FILES[first]}`).then(as
   if (crowd) {
     // the hive: every bee small, so the painted ground alone, and film for wings
     // and for a coat a few shells each, over the painted ground (?nofur: the ground alone)
-    const coat = body && !query.has('nofur') ? { material: shellMaterial(body, names.length + 1), layers: HIVE_SHELLS } : undefined;
+    const coat = body && !query.has('nofur') ? { material: shellMaterial(body, names.length + 1), layers: HIVE_SHELLS, halo: query.has('nohalo') ? undefined : haloMaterial(body.geometry), haloAt: HALO.at } : undefined;
     shellU.uShells.value = HIVE_SHELLS;
     shellU.uShow.value = 1;
     bare.value = coat ? 0.75 : 1; // (most of the crowd has no shells over its ground: the ground is its coat)
@@ -1118,10 +1331,23 @@ new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}${FILES[first]}`).then(as
       sparse: mesh === body ? cheapBody : mesh === eyes ? cheapEye : undefined,
     })), crowd, coat, balls, Number(query.get('radius')) || (crowd === 1 ? 14.27 : query.has('hive') ? undefined : 10)); // (one bee: on the ball a crowd of 2000 has; the default crowd: a ball of 10 cm, half of them in the air)
     scene.add(hive.group);
+    if (crowd && !query.has('clean')) startNotes(hive);
+    // the meadow: flowers growing inwards from a sphere round the hive, its tallest reaching in near the bees (?noflowers:
+    // none, the bees on their rounds as before)
+    if (!query.has('noflowers')) {
+      if (import.meta.env.DEV) try { meadowSaved = JSON.parse(localStorage.getItem(SAVED) ?? 'null') ?? undefined; } catch { /* none */ }
+      if (meadowSaved?.v !== SAVED_V) meadowSaved = undefined; // (kept with other species: not these)
+      plantMeadow(meadowRadii);
+      // petals and clover leaves loose in the air round it (?nofloat for none)
+      if (!query.has('nofloat') && !query.has('clean')) {
+        floaters = makeFloaters(hive.radius, meadow?.colours ?? []);
+        hive.group.add(floaters.group);
+      }
+    }
     // From outside the ball, a little above it, so near that it fills the viewport: its edge is a little past the top and
     // the bottom of the picture (the sides, the picture being wider, are left for the bees in the air). With the 90
     // degrees a crowd opens through that is 1.3 radii (a wide lens close), with 30 four (that is scale 1).
-    camera.fov = THREE.MathUtils.clamp(Number(query.get('fov')) || 45, FOV[0], FOV[1]);
+    camera.fov = THREE.MathUtils.clamp(Number(query.get('fov')) || 30, FOV[0], FOV[1]);
     camera.updateProjectionMatrix();
     // (far enough that the ball is some three quarters of the picture's height, the bees in the air round it)
     const away = THREE.MathUtils.clamp(hive.radius / (Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 0.72), hive.radius * 1.15, hive.radius * 6);
@@ -1129,10 +1355,14 @@ new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}${FILES[first]}`).then(as
     camera.position.set(0.3, 0.5, 4.2).normalize().multiplyScalar(away);
     home = camera.position.distanceTo(controls.target);
     controls.maxDistance = home / SCALES[SCALES.length - 1] + 1;
-    controls.minDistance = hive.radius + 0.9; // (no nearer than a bee's height and a little over the bees' backs)
+    // (the wheel no nearer than seen four times as large: closer the bees only fill the picture; nothing ever under a
+    // bee's height and a little over the bees' backs: frame())
+    nearest = home / 4;
     if (query.has('scale')) seen(Number(query.get('scale')) || 1);
+    if (OPENING && !query.has('field')) openFirst = hive.fillHole(2, 12, 0.6, 1.4)[0] ?? -1; // (the page opens over the hole at the top: a dozen down it, to come up one after another)
     camera.far = Math.max(controls.maxDistance * 1.5, home + hive.radius * 7); // (and past the bees out on their rounds)
     camera.updateProjectionMatrix();
+    if (query.has('field')) setField(true);
     await refsReady;
     if (bench && query.has('debug')) hiveBench(); // (the whole panel is for ?debug)
     sparser().then(() => {
@@ -1242,8 +1472,8 @@ function setLens(wanted: number) {
     camera.position.sub(controls.target).multiplyScalar(k).add(controls.target);
     home *= k;
     HOME *= k;
-    controls.minDistance *= k;
     controls.maxDistance *= k;
+    nearest *= k;
     camera.far = Math.max(camera.far, controls.maxDistance * 1.5);
   }
   camera.fov = fov;
@@ -1318,6 +1548,93 @@ function postSettings() {
   return box;
 }
 
+/** the meadow, live: how far out it grows, and whether the flowers behind the camera are hidden */
+function meadowSettings() {
+  const box = document.createElement('details');
+  box.className = 'size post';
+  const title = document.createElement('summary');
+  title.textContent = 'meadow';
+  const label = document.createElement('label');
+  label.className = 'size lens';
+  const slide = document.createElement('input'), says = document.createElement('span');
+  Object.assign(slide, { type: 'range', min: '1.5', max: '8', step: '0.1', value: String(meadowRadii) });
+  const show = () => (says.textContent = `${Number(slide.value).toFixed(1)} r`);
+  let later = 0;
+  slide.oninput = () => { show(); clearTimeout(later); later = window.setTimeout(() => plantMeadow(Number(slide.value)), 120); }; // (made again once it rests)
+  show();
+  label.append('radius', slide, says);
+  const cull = document.createElement('button'), buttons = document.createElement('div');
+  const say = () => { cull.textContent = `hide behind camera: ${flowerCull.value ? 'on' : 'off'}`; cull.classList.toggle('on', !!flowerCull.value); };
+  cull.onclick = () => { flowerCull.value = flowerCull.value ? 0 : 1; say(); };
+  say();
+  buttons.className = 'poses';
+  buttons.append(cull);
+  box.append(title, label, buttons);
+  return box;
+}
+
+/** a line a species: solo, mute, its json; its stem, its flowers and how many of it, times as set (the meadow made
+ * again once a slider rests); and every species' json at once, or all back as set */
+function speciesSettings() {
+  const box = document.createElement('details');
+  box.className = 'size post species';
+  const title = document.createElement('summary');
+  title.textContent = 'species';
+  const list = document.createElement('div');
+  let later = 0;
+  const replant = () => { clearTimeout(later); later = window.setTimeout(() => plantMeadow(meadowRadii), 250); };
+  const button = (text: string, act: (b: HTMLButtonElement) => void, on = false) => {
+    const b = document.createElement('button');
+    b.textContent = text;
+    b.classList.toggle('on', on);
+    b.onclick = () => act(b);
+    return b;
+  };
+  const copy = (b: HTMLButtonElement, what: unknown) => {
+    void navigator.clipboard?.writeText(JSON.stringify(what, null, 2));
+    const was = b.textContent;
+    b.textContent = 'copied';
+    setTimeout(() => (b.textContent = was), 900);
+  };
+  const render = () => {
+    list.replaceChildren();
+    const base = meadowBase();
+    base.forEach((sp, i) => {
+      const t = tweaks[i] ?? (tweaks[i] = untweaked());
+      const head = document.createElement('div'), name = document.createElement('span');
+      head.className = 'poses kind';
+      name.className = 'name';
+      name.textContent = `${i + 1} ${sp.name ?? ''}`;
+      const solo = button('solo', (b) => { t.solo = !t.solo; b.classList.toggle('on', t.solo); showSpecies(); }, t.solo);
+      const mute = button('mute', (b) => { t.mute = !t.mute; b.classList.toggle('on', t.mute); showSpecies(); }, t.mute);
+      head.append(name, solo, mute, button('json', (b) => copy(b, tuned(sp, t))));
+      list.append(head);
+      const slider = (label: string, key: 'stem' | 'size' | 'amount', min: number, max: number) => {
+        const row = document.createElement('label'), slide = document.createElement('input'), says = document.createElement('span');
+        row.className = 'size lens';
+        Object.assign(slide, { type: 'range', min: String(min), max: String(max), step: '0.05', value: String(t[key]) });
+        const show = () => (says.textContent = `×${Number(slide.value).toFixed(2)}`);
+        slide.oninput = () => { t[key] = Number(slide.value); show(); replant(); };
+        show();
+        row.append(label, slide, says);
+        list.append(row);
+      };
+      slider('stem', 'stem', 0.3, 2.5);
+      slider('size', 'size', 0.3, 3);
+      slider('amount', 'amount', 0, 3);
+    });
+  };
+  const top = document.createElement('div');
+  top.className = 'poses';
+  top.append(
+    button('copy all json', (b) => copy(b, { seed: meadowSeed(), species: meadowBase().map((sp, i) => tuned(sp, tweaks[i])), layout: meadowSaved?.layout ?? LAYOUT })),
+    button('reset all', () => { tweaks = meadowBase().map(untweaked); render(); plantMeadow(meadowRadii); }),
+  );
+  render();
+  box.append(title, top, list);
+  return box;
+}
+
 function scaleSlider() {
   const size = document.createElement('label');
   size.className = 'size';
@@ -1381,7 +1698,7 @@ function hiveBench() {
   const hold = pauseButton();
   hold.className = 'fold';
   const refs = refButtons(true);
-  el.append(back, hold, lightButton(), scaleSlider(), lensSlider(), qualityButtons(), ...(post ? [postSettings()] : []), ...(refs ? [refs] : []), readout);
+  el.append(back, hold, lightButton(), scaleSlider(), lensSlider(), qualityButtons(), ...(post ? [postSettings()] : []), ...(meadow ? [meadowSettings(), speciesSettings()] : []), ...(refs ? [refs] : []), readout);
   document.body.append(el);
 }
 
@@ -1640,6 +1957,115 @@ function placeHeroes(dt: number) {
   }
 }
 
+let floaters: ReturnType<typeof makeFloaters> | null = null;
+const hiveCam = new THREE.Vector3(), hiveInv = new THREE.Matrix4();
+let sceneT = 0; // (s of the hive's own time: the dance's bullet time slows it, a pause holds it)
+
+// ---- a bee on the lens -------------------------------------------------------------------------------------------------------
+// Now and then (every 25 to 70 s; ?lens one every few seconds, ?nolens never) a bee walks across the camera, on its
+// glass: seen from under, its belly and its feet to us, a third of the picture long. It comes in at an edge, wanders
+// across (stopping once, some of them, to wipe its face), and goes out at another. In picture heights (x across, y
+// up, from the middle). The focus stays on the hive: the bee, so near the lens, is a blur going over the picture.
+const LENS = { every: query.has('lens') ? [2, 5] : [25, 70], tall: 0.36, pace: 0.24 };
+const LENS_ON = !!crowd && !query.has('nolens') && !query.has('clean');
+type LensBee = { hero: Hero; x: number; y: number; a: number; phase: number; gait: number; groom: number; stopAt: number; stopFor: number; t: number; seed: number; inside: boolean };
+let lensBee: LensBee | null = null, lensHero: Hero | null = null, lensNext = 8 + Math.random() * 10, lensClock = 0, lensRow: Float32Array | null = null;
+const lensCol: Record<string, number> = {};
+const lensAhead = new THREE.Vector3(), lensUp = new THREE.Vector3(), lensLeft = new THREE.Vector3(), lensAt = new THREE.Vector3();
+const lensSize = new THREE.Vector3(1.05, 1.05, 1.05), camRight = new THREE.Vector3(), camUpV = new THREE.Vector3(), camFwd = new THREE.Vector3();
+/** how far in front of the camera a bee of its own size is LENS.tall of the picture, cm */
+const lensDistance = () => (1.85 * 1.05) / (LENS.tall * 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+function lens(dt: number) {
+  if (!LENS_ON || !hive || !heroBase) return;
+  if (!paused) lensClock += dt;
+  if (!lensBee && lensClock > lensNext && !riding && !openOn) {
+    // in at an edge, a bee's length outside it, heading in towards somewhere near the middle
+    const w = camera.aspect / 2 + LENS.tall * 0.7, h = 0.5 + LENS.tall * 0.7, side = Math.floor(Math.random() * 4);
+    const x = side < 2 ? (side ? w : -w) : (Math.random() - 0.5) * camera.aspect, y = side < 2 ? (Math.random() - 0.5) * 0.8 : side === 2 ? h : -h;
+    const tx = (Math.random() - 0.5) * camera.aspect * 0.5, ty = (Math.random() - 0.5) * 0.4;
+    lensHero ??= newHero();
+    lensHero.fade = 1;
+    lensHero.group.visible = true;
+    lensBee = { hero: lensHero, x, y, a: Math.atan2(ty - y, tx - x), phase: 0, gait: 0, groom: 0, stopAt: Math.random() < 0.6 ? 1.5 + Math.random() * 2 : 1e9, stopFor: 1.5 + Math.random() * 2, t: 0, seed: Math.random() * 100, inside: false };
+  }
+  const b = lensBee;
+  if (!b) return;
+  // walking: a wander on its heading; stopped, a while, wiping its face with one front foot and the other
+  if (!paused) {
+    b.t += dt;
+    const stopped = b.t > b.stopAt && b.t < b.stopAt + b.stopFor;
+    b.gait += ((stopped ? 0 : 1) - b.gait) * (1 - Math.exp(-dt * 6));
+    b.groom += ((stopped ? 1 : 0) - b.groom) * (1 - Math.exp(-dt * 4));
+    b.a += (Math.sin(b.t * 0.9 + b.seed) * 0.5 + Math.sin(b.t * 2.1 + b.seed * 2) * 0.3) * dt * b.gait;
+    const step = LENS.pace * b.gait * dt;
+    b.x += Math.cos(b.a) * step;
+    b.y += Math.sin(b.a) * step;
+    b.phase += (LENS.pace * b.gait / (LENS.tall * 0.28)) * dt * 6.2832;
+  }
+  const w = camera.aspect / 2 + LENS.tall * 0.75, h = 0.5 + LENS.tall * 0.75;
+  const inFrame = Math.abs(b.x) < camera.aspect / 2 && Math.abs(b.y) < 0.5;
+  if (inFrame) b.inside = true;
+  const out = Math.abs(b.x) > w || Math.abs(b.y) > h;
+  if ((b.inside && out) || b.t > 30 || (out && b.t > 4)) { // (and one that wandered off without coming in, or for too long)
+    // out: gone, till the next
+    b.hero.group.visible = false;
+    lensBee = null;
+    notes?.lens(null);
+    lensClock = 0;
+    lensNext = LENS.every[0] + Math.random() * (LENS.every[1] - LENS.every[0]);
+    return;
+  }
+  // on the glass: its up into the picture (its back away from us), its heading across it
+  camera.updateMatrixWorld();
+  camRight.setFromMatrixColumn(camera.matrixWorld, 0);
+  camUpV.setFromMatrixColumn(camera.matrixWorld, 1);
+  camFwd.setFromMatrixColumn(camera.matrixWorld, 2).negate();
+  const d = lensDistance(), H = 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  lensUp.copy(camFwd);
+  lensAhead.copy(camRight).multiplyScalar(Math.cos(b.a)).addScaledVector(camUpV, Math.sin(b.a));
+  lensLeft.crossVectors(lensUp, lensAhead);
+  lensAt.copy(camera.position).addScaledVector(camFwd, d).addScaledVector(camRight, b.x * H).addScaledVector(camUpV, b.y * H);
+  b.hero.group.matrix.makeBasis(lensLeft, lensUp, lensAhead).scale(lensSize).setPosition(lensAt);
+  // (and in the field notes: a louse on the lens)
+  if (notes) {
+    const ph = canvas.clientHeight;
+    notes.lens({ x: canvas.clientWidth / 2 + b.x * ph, y: ph / 2 - b.y * ph, size: LENS.tall * ph, seed: b.seed });
+  }
+  b.hero.group.matrixWorldNeedsUpdate = true;
+  // its pose: a walk on its two tripods, its antennae feeling about, grooming when stopped
+  if (!lensRow) {
+    lensRow = new Float32Array(names.length + 1);
+    names.forEach((n, i) => (lensCol[n] = i + 1));
+  }
+  const row = lensRow, set = (n: string, v: number) => lensCol[n] && (row[lensCol[n]] = v);
+  row.fill(0);
+  row[0] = 1;
+  const c = Math.cos(b.phase), sw = Math.sin(b.phase), g = b.gait, tt = lensClock;
+  for (const leg of LEGS) {
+    const tri = TRIPOD.has(leg), cs = tri ? c : -c, sn = tri ? sw : -sw;
+    set(`leg_${leg}_fwd`, Math.max(0, cs) * 0.8 * g);
+    set(`leg_${leg}_back`, Math.max(0, -cs) * 0.8 * g);
+    set(`leg_${leg}_lift`, Math.max(0, -sn) * 0.8 * g);
+  }
+  const wipe = Math.sin(tt * 6 + b.seed);
+  if (b.groom > 0.01) {
+    set('leg_fl_lift', Math.max(0, wipe) * 0.9 * b.groom);
+    set('leg_fr_lift', Math.max(0, -wipe) * 0.9 * b.groom);
+    set('head_down', 0.35 * b.groom);
+  }
+  set('abdomen_left', Math.max(0, sw) * 0.25 * g);
+  set('abdomen_right', Math.max(0, -sw) * 0.25 * g);
+  set('abdomen_stretch', 0.12 + 0.1 * Math.sin(tt * 3.1 + b.seed));
+  set('abdomen_down', 0.12);
+  set('antenna_l_up', 0.35 + 0.35 * Math.sin(tt * 6 + b.seed));
+  set('antenna_r_up', 0.35 + 0.35 * Math.sin(tt * 6 + b.seed + 2));
+  set('antenna_l_out', 0.3 + 0.3 * Math.sin(tt * 2.3 + b.seed * 2));
+  set('antenna_r_out', 0.3 + 0.3 * Math.sin(tt * 2.3 + b.seed * 2 + 1.4));
+  set('wing_l_fold', 0.9);
+  set('wing_r_fold', 0.9);
+  poseHero(b.hero, row);
+}
+
 // ---- the room ----------------------------------------------------------------------------------------------------------------
 // A hive's comb is lit from beneath in a dark room: a warm lamp under it (and the comb's own cells glowing, see
 // hive.ts), the room near black and brown. Light off (the bench's button, ?light=0) it is dim and cold: blue
@@ -1655,8 +2081,35 @@ const WHITE = ROOM === 'white';
 if (WHITE) document.body.classList.add('white');
 const warm = { sun: new THREE.Color(0xffb870), fill: new THREE.Color(0xffa050), room: new THREE.Color(0x0e0703) };
 const cold = { sun: new THREE.Color(0x6f8cc8), fill: new THREE.Color(0x3c5a9a), room: new THREE.Color(0x05070c) };
+// In a crowd the lights go round with the camera: the lamp, the sun and the fill stand where they stood for a camera
+// in front of the ball, turned to wherever the camera is about it (its way out from the ball's middle, so from the
+// flowers' sphere, not a lamp on the camera; the picture's up and right about that way), eased (LIGHT_FOLLOW a
+// second) so a camera close in, turning fast, does not swing them. Lit the same from any side.
+const LIGHT_FOLLOW = 1.5;
+const RIG = { under: new THREE.Vector3(0, -1.5, 4), sun: sun.position.clone(), fill: fill.position.clone() }; // (right, up, towards the camera)
+const rigOut = new THREE.Vector3(0, 0, 1), rigUp = new THREE.Vector3(0, 1, 0), rigRight = new THREE.Vector3(), rigWant = new THREE.Vector3(), rigBall = new THREE.Vector3();
+const rigPlace = (light: THREE.DirectionalLight, at: THREE.Vector3) =>
+  light.position.copy(rigBall).addScaledVector(rigRight, at.x).addScaledVector(rigUp, at.y).addScaledVector(rigOut, at.z);
+function aimLights(dt: number) {
+  rigBall.setFromMatrixPosition(hive!.group.matrixWorld);
+  const k = 1 - Math.exp(-dt * LIGHT_FOLLOW);
+  rigWant.subVectors(camera.position, rigBall).normalize();
+  if (rigWant.lengthSq() > 0.5) rigOut.lerp(rigWant, k).normalize();
+  rigWant.set(0, 1, 0).applyQuaternion(camera.quaternion); // (the picture's up)
+  rigUp.lerp(rigWant, k);
+  rigUp.addScaledVector(rigOut, -rigUp.dot(rigOut));
+  if (rigUp.lengthSq() < 1e-4) rigUp.set(0, 1, 0).addScaledVector(rigOut, -rigOut.y);
+  rigUp.normalize();
+  rigRight.crossVectors(rigUp, rigOut);
+  rigPlace(under, RIG.under);
+  rigPlace(sun, RIG.sun);
+  rigPlace(fill, RIG.fill);
+  under.target.position.copy(rigBall), sun.target.position.copy(rigBall), fill.target.position.copy(rigBall);
+  under.target.updateMatrixWorld(), sun.target.updateMatrixWorld(), fill.target.updateMatrixWorld();
+}
 function lighting(dt: number) {
   under.visible = true;
+  if (hive) aimLights(dt);
   lightOn.value += (lightGoal - lightOn.value) * (1 - Math.exp(-dt * 4));
   const l = lightOn.value;
   under.intensity = 3.2 * l;
@@ -1693,29 +2146,80 @@ function lightButton() {
 const FLUFF = Number(query.get('fluff') ?? 1);
 const post = FLUFF > 0 ? makePost(renderer) : undefined;
 const paper = post?.paper ?? { value: new THREE.Color(0xe8e3d6) };
+flowerPaper.value = paper.value; // (a stem fades into the paper at its root: by alpha through the post chain, else into its colour)
+flowerPaperDrawn.value = post ? 0 : 1;
 const spread = post?.spread ?? { value: 3 };
 const drew = { tris: 0, calls: 0 };
 
+/** cm from the camera that is sharp: on a ball the bees' backs on its near side (the ball's radius, and a bee's height, from the middle) */
+const hiveFocus = () => choreFocus ?? Math.max(0.15, camera.position.distanceTo(controls.target) - (hive ? hive.radius + 0.8 : 0) + tune.focus);
 function draw() {
   if (post) {
     // sharp where the camera looks: on a ball the bees' backs on its near side (the ball's radius, and a bee's height, from the middle)
-    const focus = choreFocus ?? Math.max(0.15, camera.position.distanceTo(controls.target) - (hive ? hive.radius + 0.8 : 0) + tune.focus);
+    if (field?.on.value) {
+      field.flowers.lod(camera, renderer.domElement.height, performance.now() / 1000);
+      const done = post.render(field.scene, camera, { focus: fieldFocus, dof: tune.dof * 0.6, ssao: 0, look: tune.look, light: 1, fov: camera.fov, time: performance.now() / 1000, debug: tune.debug, vignette: 0, blur: FIELD_BLUR });
+      (drew.tris = done.tris), (drew.calls = done.calls);
+      return;
+    }
+    const focus = hiveFocus();
+    if (meadow?.group.visible) meadow.lod(camera, renderer.domElement.height, performance.now() / 1000); // (far plants in fewer triangles)
     const done = post.render(scene, camera, { focus, dof: tune.dof * lensOpen, ssao: tune.ssao, look: tune.look, light: lightOn.value, fov: camera.fov, time: performance.now() / 1000, debug: tune.debug, vignette: WHITE ? 0 : 1, dim: hive && tune.dim > 0 ? { centre: hive.group.position, from: hive.radius + 1.8, to: hive.radius * 2.6, amount: tune.dim } : undefined });
     drew.tris = done.tris;
     drew.calls = done.calls;
   } else {
-    renderer.render(scene, camera);
+    renderer.render(field?.on.value ? field.scene : scene, camera);
     drew.tris = renderer.info.render.triangles;
     drew.calls = renderer.info.render.calls;
   }
 }
 
 // ---- the frame -------------------------------------------------------------------------------------------------------------
+// The hive is drawn at 1 pixel to a pixel unless picked otherwise: every pass of the post chain is paid for per pixel. The settings
+// wheel top right (or =, the key whatever the layout puts it on) picks 1, 1.5 or 2, kept for the next visit; ?dpr= sets
+// it for the one; never over 2, nor over what the screen has
+const DPRS = [1, 1.5, 2];
+const dprKept = (() => { try { return Number(localStorage.getItem('hive-dpr')); } catch { return 0; } })();
+let dprCap = Math.min(Number(query.get('dpr')) || (DPRS.includes(dprKept) ? dprKept : crowd ? 1 : 2), 2);
+let sayDpr = () => {};
+function setDpr(to: number) {
+  dprCap = to;
+  try { localStorage.setItem('hive-dpr', String(to)); } catch { /* (a private window: for this visit only) */ }
+  resize();
+  sayDpr();
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key !== '=' || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey) return;
+  setDpr(DPRS[(DPRS.indexOf(dprCap) + 1) % DPRS.length]);
+});
+{
+  // the wheel, left of the notes' button; its panel drops under it
+  const wheel = document.createElement('button');
+  wheel.type = 'button';
+  wheel.className = 'gear';
+  wheel.title = 'Settings';
+  wheel.setAttribute('aria-expanded', 'false');
+  wheel.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+  const panel = document.createElement('div');
+  panel.className = 'settings';
+  panel.hidden = true;
+  panel.innerHTML = `<span>Resolution</span><div class="pick">${DPRS.map((d) => `<button type="button" data-dpr="${d}">${d}x</button>`).join('')}</div>`;
+  sayDpr = () => panel.querySelectorAll<HTMLButtonElement>('[data-dpr]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.dpr) === dprCap)));
+  sayDpr();
+  const open = (on: boolean) => ((panel.hidden = !on), wheel.setAttribute('aria-expanded', String(on)), wheel.classList.toggle('on', on));
+  wheel.onclick = () => open(panel.hidden);
+  panel.onclick = (e) => {
+    const b = (e.target as Element).closest<HTMLButtonElement>('[data-dpr]');
+    if (b) setDpr(Number(b.dataset.dpr));
+  };
+  // (a press anywhere else closes it)
+  window.addEventListener('pointerdown', (e) => !panel.hidden && !panel.contains(e.target as Node) && !wheel.contains(e.target as Node) && open(false));
+  document.body.append(wheel, panel);
+}
 function resize() {
   const w = canvas.clientWidth, h = canvas.clientHeight; // the canvas is half the window beside a reference
   if (!w || !h) return; // a window not shown yet has no size, and a camera with no aspect is lost for good
-  // the hive is drawn at 1.25 pixels to a pixel at most (?dpr=): every pass of the post chain is paid for per pixel
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, Number(query.get('dpr')) || (crowd ? 1.25 : 2)));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, dprCap));
   renderer.setSize(w, h, false);
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   post?.resize(size.x, size.y);
@@ -1764,11 +2268,32 @@ function fpsMeter(t: number, ms: number) {
 }
 
 let last = performance.now();
+/** the notes, their button (top right, by the sound's), i, and the pointer over the picture for the one it is on */
+function startNotes(h: Hive) {
+  notes = makeLabels(h, !query.has('black') && !query.has('dark'), notesOn);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'notes';
+  button.title = 'Field notes on or off (i)';
+  button.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10.5 12h3M12 10.5v3"/></svg>';
+  const say = () => (button.classList.toggle('off', !notesOn), button.setAttribute('aria-pressed', String(notesOn)));
+  const flip = () => ((notesOn = !notesOn), say());
+  say();
+  button.onclick = flip;
+  document.body.append(button);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'KeyI' && !(e.target instanceof HTMLInputElement) && !e.metaKey && !e.ctrlKey) flip();
+  });
+  canvas.addEventListener('pointermove', (e) => notes!.hover(e.pointerType === 'mouse' && !e.buttons ? e.clientX : null, e.clientY));
+  canvas.addEventListener('pointerleave', () => notes!.hover(null));
+}
 function frame(t: number) {
   if (meter) fpsMeter(t, t - last);
   const dt = Math.min(0.05, (t - last) / 1000);
   last = t;
-  if (hive) {
+  const fielding = !!field?.on.value;
+  if (fielding) (sceneT += paused ? 0 : dt), lighting(dt), paper.value.copy(FIELD_SKY), renderer.setClearColor(paper.value), buzz?.update(0, lightOn.value, paused); // (the hive held, its hum far off; the paper the sky)
+  else if (hive) {
     // what each bee wears is by where the camera is, which has moved even if they have not
     hive.view.camera = camera;
     hive.view.height = canvas.clientHeight * Math.min(window.devicePixelRatio, 2); // (what a 2x screen shows: the levels do not change with the pixel ratio the hive is drawn at)
@@ -1778,20 +2303,40 @@ function frame(t: number) {
     if (heroTick++ % 6 === 0) chooseHeroes();
     snapTick();
     if (paused) hive.refresh();
-    else hive.step(dt * slowNow); // (slowed, or held, in the dance's bullet time)
+    else hive.step(dt * slowNow), (sceneT += dt * slowNow); // (slowed, or held, in the dance's bullet time)
     lighting(dt);
     buzz?.update(THREE.MathUtils.clamp(1 - (camera.position.distanceTo(controls.target) / hive.radius - 1.06) / 1.4, 0, 1), lightOn.value, paused);
     placeHeroes(dt);
   }
   else if (parts.length) step(paused ? 0 : dt); // held still, a slider still moves its target
   // the ball turns, not the camera (at 1, six degrees a second, as OrbitControls' turntable was)
-  if (hive && !paused && TURN !== 0) hive.group.rotation.y += THREE.MathUtils.degToRad(6) * TURN * dt * slowNow * ballTurn;
+  if (hive && !fielding && !paused && TURN !== 0) hive.group.rotation.y += THREE.MathUtils.degToRad(6) * TURN * dt * slowNow * ballTurn;
   slowNow += (choreSlow - slowNow) * (1 - Math.exp(-dt * 10)); // (into and out of it in a tenth of a second or so)
+  if (notes) {
+    notes.enabled = notesOn && !demo && !fielding;
+    notes.update(dt, camera, riding ? rider : -1, t / 1000);
+  }
+  if (fielding) {
+    fieldFocus = field!.fly(camera, dt, paused);
+    flowerTime.value = sceneT;
+    draw();
+    return requestAnimationFrame(frame);
+  }
   choreograph();
+  if (hive) controls.minDistance = Math.max(hive.radius + 0.9, Math.min(nearest, camera.position.distanceTo(controls.target))); // (in no further, never pushed out)
   controls.update();
   choreLookAt();
   if (hive) cost(t);
   else detail();
+  lens(dt);
+  if (hive) {
+    // the camera in the hive's frame (the meadow's too: it is in it as it is): the plants lean out of its way, the
+    // floaters shrink from it; and the wind and the floaters on the hive's clock (slowed, held, with the bees)
+    hiveCam.copy(camera.position).applyMatrix4(hiveInv.copy(hive.group.matrixWorld).invert());
+    flowerCam.value.copy(hiveCam);
+    flowerTime.value = sceneT;
+    if (floaters?.group.visible) floaters.update(sceneT, hiveCam);
+  }
   anatomy();
   refZoom();
   scaleFollows();
@@ -1824,6 +2369,8 @@ window.addEventListener('keydown', (e) => {
   // the demo: the song from the top (a key is a touch: it may make sound), the dance keeping time with it
   demo = true;
   choreLeft = 0;
+  if (hive) hive.view.forage = null; // (the dance: the bees on their rounds, no meadow)
+  if (meadow) meadow.group.visible = false;
   document.body.append(fade);
   if (buzz) (buzz.muted = false), buzz.song(), buzz.start(), saySound();
 });
@@ -1842,7 +2389,7 @@ const hash = (n: number, k: number) => (((Math.sin(n * k + 4.1) * 43758.5453) % 
 const shotOf = (beat: number) => SHOTS[Math.floor(hash(beat, 12.9898) * SHOTS.length)];
 const moveOf = (round: number) => MOVES[Math.floor(hash(round, 39.346) * MOVES.length)];
 let choreLeft = 0;
-// (a drag, not a click: a click on the ball is for the bees, and leaves the camera be)
+// (a drag, not a click, takes the camera)
 canvas.addEventListener('pointermove', (e) => {
   if (e.buttons && Math.hypot(e.clientX - clickFrom.x, e.clientY - clickFrom.y) > 6) choreLeft = performance.now() + 8000;
 });
@@ -1851,6 +2398,17 @@ let choreHeard = false, ended = false;
 let choreFirst: number | undefined; // (the round the dance began on: the intro counts from it)
 let choreRound = -1, choreBee = -1, choreBeat = -1, choreOn = false, choreMoving = false, choreUnder = false, choreFlyer = -1;
 let choreFocus: number | undefined; // (cm: where the lens is sharp: on the bee)
+// what the last frame drew, for whatever takes the camera next to ease out of: whether the dance had it (else the
+// hand), and its focus then
+let choreHad = false, choreHadFocus: number | undefined;
+/** the camera as the last frame drew it: where it is, where it looked (the dance's look, else the hand's target), the
+ * picture's up (the camera's own: its up is put back to the world's after each look) and the focus */
+function catchCamera(out: { pos: THREE.Vector3; look: THREE.Vector3; up: THREE.Vector3; focus: number }) {
+  out.pos.copy(camera.position);
+  out.look.copy(choreHad ? choreLook : controls.target);
+  out.up.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  out.focus = choreHad ? (choreHadFocus ?? camera.position.distanceTo(out.look)) : hiveFocus();
+}
 const choreFrom = new THREE.Vector3(), choreLookFrom = new THREE.Vector3(), choreLook = new THREE.Vector3();
 const choreDir = new THREE.Vector3(), choreAt = new THREE.Vector3(), choreTo = new THREE.Vector3(), choreToLook = new THREE.Vector3(), choreWay = new THREE.Vector3();
 const moveFrom = new THREE.Vector3(), moveAxis = new THREE.Vector3(), flyerWas = new THREE.Vector3(), flyerWay = new THREE.Vector3(0, 0, 1);
@@ -1858,12 +2416,27 @@ const smooth = (t: number) => t * t * (3 - 2 * t);
 const choreHead = new THREE.Vector3(0, 0, 1), shake = new THREE.Vector3();
 const WORLD_UP = new THREE.Vector3(0, 1, 0), choreUp = new THREE.Vector3(0, 1, 0), choreUpFrom = new THREE.Vector3(0, 1, 0);
 function choreograph() {
+  choreHad = choreOn;
+  choreHadFocus = choreFocus;
   choreOn = false;
   choreFocus = undefined;
   choreSlow = 1;
   if (hive) (hive.view.hideAir = false), (hive.view.letter = null);
-  if (!CHORE || !hive || paused || performance.now() < choreLeft) return (idleOn = false), undefined;
-  if (!demo) return drift();
+  if (openOn && hive && !paused && !demo) {
+    if (performance.now() < choreLeft) endOpening(false); // (a hand on it: the opening is over)
+    else return opening();
+  }
+  if (riding && rideUntil >= 0 && performance.now() / 1000 > rideUntil) {
+    // (the tap's while is up: let go, the drift eases out from there)
+    riding = false;
+    rider = -1;
+    rideUntil = -1;
+    idleOn = false;
+    idleHandoff = true;
+  }
+  if (riding && hive && !paused && !demo) return ride();
+  if (!CHORE || !hive || paused || performance.now() < choreLeft) return (idleOn = false), (scanFrom = -1), undefined;
+  if (!demo) return scanning ? closeScan() : drift();
   const bpm = Number(query.get('bpm') ?? 120) || 120;
   // (a step of the dance is a bar, four beats: ?step=2 for twice as many moves)
   const heard = buzz?.beats();
@@ -2019,35 +2592,42 @@ function choreograph() {
 }
 /** after the controls: the camera looks where the dance has it look (the bee) */
 // ---- without the demo: a slow drift ------------------------------------------------------------------------------------
-// The camera over the ball, looking straight down at the bees under it, turning slowly about its own axis; it glides
-// (by the ball's polar coordinates, a great circle) to another place on the ball, and another, and all the while rises,
-// from a bee's length over their backs to where the whole ball is in the picture, and stays there. A hand on it takes
-// over; let go, it eases back into the drift from where it was left.
-const DRIFT = { from: 2.2, to: 22, out: Number(query.get('out')) || 150, glide: 12, roll: 0.05 }; // (cm over the backs, at first and at last; s to get out there (?out=), s a glide; radians a second)
-let idleOn = false, idleT = 0, idleLast = 0, idleGlide = 0, idleBlend = 1, idleBias = 0; // (idleBias: cm nearer or further than the rise, where a hand left it)
+// The camera over the ball, looking straight down at its middle, turning slowly about its own axis; it glides (by the
+// ball's polar coordinates, a great circle) to another place on the ball, and another, as far out as scale 0.72: the
+// ball, the bees in the air and the meadow round them in the picture. (The page opens closer: see the opening, after
+// which it eases out into this.) ?out=N starts a bee's length over the backs and rises out there in N s (the clip). A
+// hand on it takes over; let go, it eases back into the drift from where it was left.
+const DRIFT = { scale: 0.72, from: 2.2, out: Number(query.get('out')) || 0, glide: 12, roll: 0.05 }; // (how far out, as a scale; with ?out=, cm over the backs at first and s to get out; s a glide; radians a second)
+/** how far over the bees' backs the drift has the camera now, cm */
+const driftHeight = () => {
+  const far = home / DRIFT.scale - hive!.radius;
+  return DRIFT.out ? THREE.MathUtils.lerp(DRIFT.from, far, smooth(Math.min(1, idleT / DRIFT.out))) : far;
+};
+let idleHandoff = false, idleBlendFor = 2; // (the opening hands the camera over: eased out to the drift, slowly)
+let idleOn = false, idleT = 0, idleLast = 0, idleGlide = 0, idleBlend = 1, idleBias = 0; // (idleBias: cm nearer or further than the drift, where a hand left it)
 const idleA = new THREE.Vector3(), idleB = new THREE.Vector3(0, 0, 1), idleDir = new THREE.Vector3(), idleUp = new THREE.Vector3(0, 1, 0);
-const idleCaught = { pos: new THREE.Vector3(), look: new THREE.Vector3(), up: new THREE.Vector3() };
+const idleCaught = { pos: new THREE.Vector3(), look: new THREE.Vector3(), up: new THREE.Vector3(), focus: 0 };
 function drift() {
   const R = hive!.radius, now = performance.now() / 1000;
   if (!idleOn) {
     // (re)starting: from where the camera is; the first time at once, after a hand on it over two seconds
     idleOn = true;
-    idleBlend = idleLast ? 0 : 1;
+    idleBlend = idleLast || idleHandoff ? 0 : 1;
+    idleBlendFor = idleHandoff ? 6 : 2;
     idleA.copy(camera.position).normalize();
     idleB.copy(idleA);
     idleGlide = 0;
     if (!idleLast) idleUp.copy(camera.up); // (after a hand on it, the roll it had)
     // (and as far out as the hand left it: the drift never pulls it in or out to where the rise had got to)
-    else idleBias = camera.position.length() - hive!.radius - THREE.MathUtils.lerp(DRIFT.from, DRIFT.to, smooth(Math.min(1, idleT / DRIFT.out)));
-    idleCaught.pos.copy(camera.position);
-    idleCaught.look.copy(controls.target);
-    idleCaught.up.copy(camera.up);
+    else idleBias = idleHandoff ? 0 : camera.position.length() - hive!.radius - driftHeight();
+    idleHandoff = false;
+    catchCamera(idleCaught); // (where it was looking, its up, its focus: eased out of, no cut)
     idleLast = now;
   }
   const dt = Math.min(0.1, now - idleLast);
   idleLast = now;
   idleT += dt;
-  idleBlend = Math.min(1, idleBlend + dt / 2);
+  idleBlend = Math.min(1, idleBlend + dt / idleBlendFor);
   // the glide: from one place to the next, easing in and out, then on to another, 35 to 70 degrees off
   idleGlide += dt / DRIFT.glide;
   if (idleGlide >= 1) {
@@ -2063,13 +2643,13 @@ function drift() {
   else idleDir.copy(idleA).multiplyScalar(Math.sin((1 - k) * arc) / Math.sin(arc)).addScaledVector(idleB, Math.sin(k * arc) / Math.sin(arc));
   idleDir.normalize();
   // the rise, and the roll (up carried along with the camera, and turned about its view)
-  const h = Math.max(0.9, THREE.MathUtils.lerp(DRIFT.from, DRIFT.to, smooth(Math.min(1, idleT / DRIFT.out))) + idleBias);
+  const h = Math.max(0.9, driftHeight() + idleBias);
   idleUp.addScaledVector(idleDir, -idleUp.dot(idleDir));
   if (idleUp.lengthSq() < 1e-6) idleUp.set(1, 0, 0).addScaledVector(idleDir, -idleDir.x);
   idleUp.normalize().applyAxisAngle(idleDir, DRIFT.roll * dt);
   // a hand holding it: a little shake, and the distance breathing in and out a tiny bit, never twice the same
   // (sums of sines at frequencies that do not meet), each by how far out it is
-  const n = (f: number, k: number) => Math.sin(idleT * f + k) * 0.6 + Math.sin(idleT * f * 2.17 + k * 3.1) * 0.4;
+  const n = (f: number, k: number) => wobble(idleT, f, k);
   const zoom = 1 + 0.05 * n(0.21, 1.3);
   sB.crossVectors(idleDir, idleUp); // (its right)
   sPos.copy(idleDir).multiplyScalar(R + h * zoom).addScaledVector(sB, h * 0.012 * n(1.1, 4.2)).addScaledVector(idleUp, h * 0.012 * n(0.93, 7.7));
@@ -2079,23 +2659,352 @@ function drift() {
   choreLook.lerpVectors(idleCaught.look, sLook, w);
   choreUp.lerpVectors(idleCaught.up, idleUp, w).normalize();
   choreHead.copy(idleUp);
-  choreFocus = camera.position.length() - R - 0.5; // (sharp on the backs of the bees under it)
+  choreFocus = THREE.MathUtils.lerp(idleCaught.focus, camera.position.length() - R - 0.5, w); // (sharp on the backs of the bees under it)
   choreOn = true;
 }
 
-// ---- a click on the ball: a moment of order ------------------------------------------------------------------------------
-// The swarm goes on buzzing and, as if by chance, exactly SNAP_AT seconds after the click it is a figure, for SNAP_HOLD,
+// ---- riding a bee: f, or ?ride (=N: cm behind it) ---------------------------------------------------------------------
+// The camera a little way off one bee in the air and always over it (over as the ball has it: out from the ball), going
+// where it goes: out to a flower, back to the comb, round again, and as it lands its back is what is seen. Its way is
+// where it has been moving (its heading when it hovers or walks), eased; where the camera is about it, every few
+// seconds a new place at random (straight behind, off to a side, higher, lower, nearer, further, but over it), eased
+// into over a few seconds; it hangs after that on a loose spring (it falls behind when the bee speeds off, swings past a
+// little when it stops), banks a little into a turn, and sways a touch, as a hand holding it would. Its up is the way
+// out of the ball, so it is never upside down. A bee that goes into a hole, or under the outer ball, is left for another
+// in the air. f again lets go: the drift takes it.
+let riding = query.has('ride'), rider = -1, rideLast = 0, rideT = 0, rideRoll = 0, rideNext = 0;
+// (cm off it; looked ahead of it; how fast its way eases, a second; the spring: how stiff, how damped (under 2·stiff it
+// swings past); the look's ease; radians of bank to a radian a second of turn, and at most; cm of sway. Where it is
+// about it: radians round from straight behind, at most either way; radians over the level, least and most; times
+// the distance, least and most; seconds to the next place, least and most; how fast it eases there, a second. Handed
+// a bee from where the camera is: s it takes to get onto it, the spring at first, and the look's ease; cm a second the
+// camera goes at most, ever, and at first)
+const RIDE = { back: Number(query.get('ride')) || 6, ahead: 1.2, way: 1.6, stiff: 6.5, damp: 9, look: 6, bank: 0.5, most: 0.3, sway: 0.25,
+  round: 0.95, over: [0.45, 1.1], far: [0.8, 1.35], every: [3.5, 7.5], ease: 0.7, into: 2.5, gentle: 1.5, lookInto: 1, fastest: 12, fastInto: 3 };
+let rideInto = -1, rideFocus = 0; // (when it was handed the bee, rideT; -1 straight onto it; the focus it had then)
+const rideAim = { round: 0, over: 0.6, far: 1 }, rideNow = { round: 0, over: 0.6, far: 1 };
+const rideFlat = new THREE.Vector3(0, 0, 1), rideRight = new THREE.Vector3();
+const rideAt = new THREE.Vector3(), rideWas = new THREE.Vector3(), rideWay = new THREE.Vector3(0, 0, 1), rideGo = new THREE.Vector3(), rideM = new THREE.Matrix4();
+const rideCam = new THREE.Vector3(), rideVel = new THREE.Vector3(), rideLook = new THREE.Vector3(), rideUp = new THREE.Vector3(0, 1, 0), rideTurn = new THREE.Vector3();
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'KeyF' || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || !crowd || demo) return;
+  riding = !riding;
+  rider = -1;
+  rideUntil = -1;
+  scanning = false;
+  if (openOn) endOpening(false);
+});
+const nearLocal = new THREE.Vector3(), nearAt = new THREE.Vector3();
+/** the bee nearest `to` (in the world) of those `ok` says, or -1 (compared in the hive's frame: one matrix, not one a bee) */
+function nearestBee(to: THREE.Vector3, ok: (i: number) => boolean) {
+  nearLocal.copy(to).applyMatrix4(hiveInv.copy(hive!.group.matrixWorld).invert());
+  let best = -1, near = Infinity;
+  for (let i = 0; i < hive!.count; i++) {
+    if (!ok(i)) continue;
+    const d = hive!.where(i, nearAt).distanceToSquared(nearLocal);
+    if (d < near) (near = d), (best = i);
+  }
+  return best;
+}
+/** in the air, on its way somewhere (not one lifted for a figure) */
+const inFlight = (i: number) => hive!.info(i).air === 1 && !hive!.lofi(i);
+/** onto bee i: from behind its heading, straight away; or (`fromCamera`, handed a bee) from where the camera is, sprung to it */
+function startRide(i: number, fromCamera: boolean) {
+  rider = i;
+  toWorld(hive!.where(rider, rideAt));
+  hive!.matrix(rider, rideM);
+  rideWay.setFromMatrixColumn(rideM, 2).normalize();
+  rideUp.copy(rideAt).normalize();
+  rideFlat.copy(rideWay).addScaledVector(rideUp, -rideWay.dot(rideUp));
+  if (rideFlat.lengthSq() < 1e-4) rideFlat.set(1, 0, 0).addScaledVector(rideUp, -rideUp.x); // (flying straight out: any way)
+  rideFlat.normalize();
+  rideWas.copy(rideAt);
+  Object.assign(rideAim, { round: 0, over: 0.6, far: 1 });
+  Object.assign(rideNow, rideAim);
+  rideNext = rideT + RIDE.every[0];
+  rideCam.copy(rideAt).add(ridePlace(sPos));
+  rideVel.set(0, 0, 0);
+  rideLook.copy(rideAt);
+  rideRoll = 0;
+  rideInto = -1;
+  if (fromCamera) rideCam.copy(camera.position), rideLook.copy(choreLook), (rideInto = rideT), (rideFocus = choreFocus ?? camera.position.distanceTo(rideAt));
+}
+function ride() {
+  const now = performance.now() / 1000, dt = Math.min(0.1, now - rideLast || 0);
+  rideLast = now;
+  idleOn = false; // (let go, the drift eases out of wherever this left it)
+  if (rider < 0 || hive!.lofi(rider)) {
+    const i = nearestBee(camera.position, inFlight);
+    if (i < 0) return drift();
+    startRide(i, false);
+  }
+  toWorld(hive!.where(rider, rideAt));
+  rideT += dt;
+  // its way: where it moved, if it moved (a bee's length a second or more), else where it faces
+  const speed = dt > 0 ? rideGo.subVectors(rideAt, rideWas).length() / dt : 0;
+  rideWas.copy(rideAt);
+  if (speed > 1.5) rideGo.normalize();
+  else hive!.matrix(rider, rideM), rideGo.setFromMatrixColumn(rideM, 2).normalize();
+  rideTurn.copy(rideWay);
+  rideWay.lerp(rideGo, 1 - Math.exp(-dt * RIDE.way)).normalize();
+  // the bank: by how fast its way turns, and which way about its up (into the turn)
+  const turn = dt > 0 ? rideTurn.cross(rideWay).dot(rideUp) / dt : 0;
+  rideRoll += (THREE.MathUtils.clamp(-turn * RIDE.bank, -RIDE.most, RIDE.most) - rideRoll) * (1 - Math.exp(-dt * 2));
+  // up: out of the ball, where it is; its way along the ball (flying straight in or out it keeps the last)
+  rideUp.copy(rideAt).normalize();
+  sN.copy(rideWay).addScaledVector(rideUp, -rideWay.dot(rideUp));
+  if (sN.lengthSq() > 0.09) rideFlat.lerp(sN.normalize(), 1 - Math.exp(-dt * 3));
+  rideFlat.addScaledVector(rideUp, -rideFlat.dot(rideUp)).normalize();
+  // now and then a new place about it, eased into
+  if (rideT > rideNext) {
+    const r = (a: number[]) => a[0] + Math.random() * (a[1] - a[0]);
+    rideAim.round = (Math.random() * 2 - 1) * RIDE.round;
+    rideAim.over = r(RIDE.over);
+    rideAim.far = r(RIDE.far);
+    rideNext = rideT + r(RIDE.every);
+  }
+  const k = 1 - Math.exp(-dt * RIDE.ease);
+  rideNow.round += (rideAim.round - rideNow.round) * k;
+  rideNow.over += (rideAim.over - rideNow.over) * k;
+  rideNow.far += (rideAim.far - rideNow.far) * k;
+  // the camera on its spring to that place (stepped in halves: a long frame does not fling it); handed the bee, a soft
+  // spring and a slow look at first, firming up; never faster than RIDE.fastest
+  const w = rideInto < 0 ? 1 : smooth(THREE.MathUtils.clamp((rideT - rideInto) / RIDE.into, 0, 1));
+  const stiff = THREE.MathUtils.lerp(RIDE.gentle, RIDE.stiff, w), damp = THREE.MathUtils.lerp(2 * RIDE.gentle, RIDE.damp, w);
+  const fastest = THREE.MathUtils.lerp(RIDE.fastInto, RIDE.fastest, w);
+  sPos.copy(rideAt).add(ridePlace(sF));
+  for (let h = 0; h < 2; h++) {
+    rideVel.addScaledVector(sN.subVectors(sPos, rideCam), stiff * stiff * dt * 0.5).multiplyScalar(Math.exp(-damp * dt * 0.5));
+    if (rideVel.length() > fastest) rideVel.setLength(fastest);
+    rideCam.addScaledVector(rideVel, dt * 0.5);
+  }
+  if (rideCam.length() < hive!.radius + 0.8) rideCam.setLength(hive!.radius + 0.8); // (never into the ball)
+  rideLook.lerp(sLook.copy(rideAt).addScaledVector(rideFlat, RIDE.ahead), 1 - Math.exp(-dt * THREE.MathUtils.lerp(RIDE.lookInto, RIDE.look, w)));
+  // the sway: sums of sines at frequencies that do not meet, never twice the same
+  const n = (f: number, k: number) => wobble(rideT, f, k);
+  sB.crossVectors(rideFlat, rideUp); // (its right)
+  camera.position.copy(rideCam).addScaledVector(sB, RIDE.sway * n(0.7, 1.3)).addScaledVector(rideUp, RIDE.sway * n(0.55, 4.2));
+  choreLook.copy(rideLook);
+  sL.subVectors(rideLook, camera.position).normalize();
+  choreUp.copy(rideUp).applyAxisAngle(sL, rideRoll + 0.03 * n(0.4, 2.7));
+  choreHead.copy(choreUp);
+  choreFocus = THREE.MathUtils.lerp(rideFocus, camera.position.distanceTo(rideAt), w); // (sharp on it)
+  choreOn = true;
+}
+/** where the camera is to be from the bee, by rideNow: round from straight behind, up over the level, so far */
+function ridePlace(out: THREE.Vector3) {
+  rideRight.crossVectors(rideFlat, rideUp);
+  const flat = Math.cos(rideNow.over), up = Math.sin(rideNow.over);
+  out.copy(rideFlat).multiplyScalar(-Math.cos(rideNow.round) * flat).addScaledVector(rideRight, Math.sin(rideNow.round) * flat).addScaledVector(rideUp, up);
+  return out.multiplyScalar(RIDE.back * rideNow.far);
+}
+
+// ---- the opening ----------------------------------------------------------------------------------------------------------
+// The page opens close over the backs a little short of the hole at the top of the ball (the one that stays where it
+// is as the ball turns), looking straight down, and scans slowly over: the hole comes up the picture and passes under
+// it (OPEN.before s in), a dozen bees down it coming up one by one, each off the mouth before the next. On past it the
+// scan quickens: along over the backs, from straight above a good while, its way wandering left and right and its
+// height breathing, then down to a couple of cm over them, looking ahead over them; then the bee
+// nearest where it looks takes off and the camera goes with it (riding it, as f does), into slow motion as it gets out
+// to its round, and after a while lets it go and eases out to the drift. A hand on it, or f, ends it. ?far (or ?out=,
+// ?scale=) opens out there instead.
+const OPENING = !DRIFT.out && !query.has('far') && !query.has('scale') && !!crowd;
+// (s till it is over the hole, and radians a second it crawls till then; s it quickens over after; s from the start
+// it scans, the first of them from straight above; radians a second along the ball, at most; radians a second it
+// turns, at most; radians looked ahead; cm over the backs, from above and skimming, and cm the height breathes from
+// above; how slow the slow motion, for how long, s; s after it till it lets go)
+const OPEN = { before: 4, crawl: 0.05, quicken: 4, scan: 20, above: 13, speed: 0.12, turn: 0.35, ahead: 0.3, high: 4.5, low: 2.1, breathe: 1, slow: 0.25, slowFor: 3.5, after: 5 };
+let openOn = OPENING, openFirst = -1, openFrom = -1, openLast = 0, openBee = -1, openSlowAt = -1;
+// (where over the ball it is, the way it goes, and their cross: it goes along the ball, turning about where it is)
+const openDir = new THREE.Vector3(0, 1, 0), openFwd = new THREE.Vector3(0.3, 0, 1).normalize(), openSide = new THREE.Vector3();
+function endOpening(handoff: boolean) {
+  openOn = false;
+  riding = false;
+  rider = -1;
+  idleOn = false;
+  idleHandoff = handoff;
+}
+const backsPos = new THREE.Vector3(), backsLook = new THREE.Vector3(), backsUp = new THREE.Vector3();
+/** the scan over the backs, a step on: openDir along the ball towards openFwd by `a` radians, openFwd turned `turn`
+ * about it; the camera `h` cm over the backs, looking `ahead` radians on, the way it goes up the picture (by `k` the
+ * ball's up), shaking a little as a hand holds it (by `t`): into backsPos, backsLook, backsUp */
+function overBacks(a: number, turn: number, h: number, ahead: number, k: number, t: number) {
+  const R = hive!.radius;
+  openSide.crossVectors(openDir, openFwd).normalize();
+  openDir.applyAxisAngle(openSide, a);
+  openFwd.applyAxisAngle(openSide, a);
+  openFwd.applyAxisAngle(openDir, turn);
+  openFwd.addScaledVector(openDir.normalize(), -openFwd.dot(openDir)).normalize();
+  // (a hand holding it: a little shake, never twice the same)
+  const n = (f: number, q: number) => wobble(t, f, q);
+  sB.crossVectors(openFwd, openDir);
+  backsPos.copy(openDir).multiplyScalar(R + h).addScaledVector(sB, 0.06 * n(0.9, 1.1)).addScaledVector(openFwd, 0.06 * n(0.7, 2.3));
+  backsLook.copy(openDir).multiplyScalar(Math.cos(ahead)).addScaledVector(openFwd, Math.sin(ahead)).multiplyScalar(R);
+  backsUp.copy(openFwd).multiplyScalar(1 - k).addScaledVector(openDir, k).normalize(); // (the way it goes up the picture, then the ball's up)
+}
+
+// ---- a tap: on a bee, the camera rides it a while (TAP.follow s, then the drift); on the ball, it goes in close over
+// the backs from where it was tapped and scans on over them as the opening does (from straight above, its way
+// wandering, eased into over TAP.into s), till the ball is tapped again: then the drift eases out from there. A bee
+// is hit within TAP.px css pixels of where it is drawn (or as large as it is drawn, close up), the nearest; none
+// behind the ball (nor in it); from out there only one in the air (the ones on it are the ball), close in any. A drag
+// is the camera's, not a tap.
+const TAP = { px: 16, bee: 0.8, follow: 20, into: 3, high: 4.5 }; // (css px; cm round a bee that hit it; s riding; s into the scan; cm over the backs)
+let scanning = false, scanFrom = -1, scanLast = 0, rideUntil = -1;
+const scanCaught = { pos: new THREE.Vector3(), look: new THREE.Vector3(), up: new THREE.Vector3(), focus: 0 };
+const tapRay = new THREE.Raycaster(), tapNdc = new THREE.Vector2(), tapAt = new THREE.Vector3(), tapScreen = new THREE.Vector3(), tapBall = new THREE.Sphere();
+/** the bee drawn nearest the point (css px in the canvas) and close enough to it, -1 none */
+function tapBee(x: number, y: number, w: number, h: number) {
+  const R = hive!.radius;
+  tapBall.set(tapAt.setFromMatrixPosition(hive!.group.matrixWorld), R * 0.97);
+  const perCm = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))); // (css px a cm at a cm out)
+  let best = -1, bestD = Infinity;
+  for (let i = 0; i < hive!.count; i++) {
+    if (hive!.lofi(i) || (!scanning && hive!.info(i).air !== 1)) continue; // (from out there the ones on the ball are the ball)
+    toWorld(hive!.where(i, tapAt));
+    const far = tapAt.distanceTo(camera.position);
+    tapScreen.copy(tapAt).project(camera);
+    if (tapScreen.z < -1 || tapScreen.z > 1) continue;
+    const d = Math.hypot((tapScreen.x * 0.5 + 0.5) * w - x, (0.5 - tapScreen.y * 0.5) * h - y);
+    if (!(d <= Math.max(TAP.px, (TAP.bee * perCm) / far)) || d >= bestD) continue; // (not a number: a bee not out, none)
+    // (not behind the ball, nor in it: the ray to it meets the ball first)
+    tapRay.ray.origin.copy(camera.position);
+    tapRay.ray.direction.subVectors(tapAt, camera.position).normalize();
+    const into = tapRay.ray.intersectSphere(tapBall, tapScreen);
+    if (into && into.distanceTo(camera.position) < far) continue;
+    (best = i), (bestD = d);
+  }
+  return best;
+}
+/** where the ray through the point meets the ball and the bees on it (a little out from it), or null */
+function tapGlobe(x: number, y: number, w: number, h: number) {
+  tapNdc.set((x / w) * 2 - 1, 1 - (y / h) * 2);
+  tapRay.setFromCamera(tapNdc, camera);
+  tapBall.set(tapAt.setFromMatrixPosition(hive!.group.matrixWorld), hive!.radius * 1.15);
+  return tapRay.ray.intersectSphere(tapBall, tapAt);
+}
+function tap(e: PointerEvent) {
+  if (!hive || !crowd || demo || e.button !== 0) return;
+  if (Math.hypot(e.clientX - clickFrom.x, e.clientY - clickFrom.y) > 6) return; // (a drag)
+  const box = canvas.getBoundingClientRect(), x = e.clientX - box.left, y = e.clientY - box.top;
+  const bee = tapBee(x, y, box.width, box.height);
+  if (bee >= 0) {
+    if (openOn) endOpening(false);
+    scanning = false;
+    choreLeft = 0;
+    startRide(bee, true);
+    riding = true;
+    rideUntil = performance.now() / 1000 + TAP.follow;
+    return;
+  }
+  const at = tapGlobe(x, y, box.width, box.height);
+  if (!at) return;
+  if (openOn) endOpening(false);
+  choreLeft = 0;
+  if (scanning || riding) {
+    // out again: the drift, from here
+    scanning = riding = false;
+    rider = -1;
+    rideUntil = -1;
+    idleOn = false;
+    idleHandoff = true;
+    return;
+  }
+  // in close where it was tapped, going up the picture
+  scanning = true;
+  scanFrom = -1;
+  openDir.copy(at).sub(tapBall.center).normalize();
+  openFwd.set(0, 1, 0).applyQuaternion(camera.quaternion); // (the picture's up)
+  openFwd.addScaledVector(openDir, -openFwd.dot(openDir));
+  if (openFwd.lengthSq() < 1e-4) openFwd.set(1, 0, 0).addScaledVector(openDir, -openDir.x);
+  openFwd.normalize();
+}
+canvas.addEventListener('pointerup', tap);
+/** the scan the tap asked for: eased into from where the camera was, then on over the backs */
+function closeScan() {
+  const now = performance.now() / 1000;
+  if (scanFrom < 0) {
+    (scanFrom = now), (scanLast = now);
+    catchCamera(scanCaught);
+  }
+  const dt = Math.min(0.1, now - scanLast), t = now - scanFrom;
+  scanLast = now;
+  idleOn = false;
+  idleHandoff = true; // (after it, the drift eases out slowly from where it was)
+  const go = smooth(THREE.MathUtils.clamp((t - TAP.into * 0.5) / 3, 0, 1)); // (it sets off as it gets there)
+  const a = OPEN.speed * go * (1 + 0.3 * wobble(t, 0.31, 0.4)) * dt;
+  overBacks(a, OPEN.turn * go * wobble(t, 0.5, 1.9) * dt, TAP.high + OPEN.breathe * wobble(t, 0.4, 0.7) * go, 0, 0, t);
+  const w = smooth(THREE.MathUtils.clamp(t / TAP.into, 0, 1));
+  camera.position.lerpVectors(scanCaught.pos, backsPos, w);
+  choreLook.lerpVectors(scanCaught.look, backsLook, w);
+  choreUp.lerpVectors(scanCaught.up, backsUp, w).normalize();
+  if (choreUp.lengthSq() < 0.5) choreUp.copy(backsUp);
+  choreHead.copy(openFwd);
+  choreFocus = THREE.MathUtils.lerp(scanCaught.focus, backsPos.distanceTo(backsLook), w);
+  choreOn = true;
+}
+function opening() {
+  const now = performance.now() / 1000, R = hive!.radius;
+  if (openFrom < 0) {
+    (openFrom = now), (openLast = now);
+    // (from short of the hole, back along the way it goes, as far as the crawl takes it till it is over it)
+    openSide.crossVectors(openDir, openFwd).normalize();
+    openDir.applyAxisAngle(openSide, -OPEN.crawl * OPEN.before);
+    openFwd.applyAxisAngle(openSide, -OPEN.crawl * OPEN.before);
+  }
+  const dt = Math.min(0.1, now - openLast), s = now - openFrom;
+  openLast = now;
+  idleOn = false;
+  if (openBee < 0) {
+    // over the hole slowly and straight, and on: quicker, its way wandering left and right, along over the backs,
+    // from straight above first; then lower, looking ahead more and more
+    const scan = s, k = smooth(THREE.MathUtils.clamp((scan - OPEN.above) / 3, 0, 1));
+    // along the ball (turning dir towards fwd about their cross)
+    const go = smooth(THREE.MathUtils.clamp((scan - OPEN.before) / OPEN.quicken, 0, 1));
+    const a = THREE.MathUtils.lerp(OPEN.crawl, OPEN.speed * (1 + 0.3 * wobble(scan, 0.31, 0.4)), go) * dt;
+    const above = OPEN.high + OPEN.breathe * wobble(scan, 0.4, 0.7) * go;
+    overBacks(a, OPEN.turn * go * (1 - k) * wobble(scan, 0.5, 1.9) * dt, THREE.MathUtils.lerp(above, OPEN.low, k), OPEN.ahead * k, k, s);
+    camera.position.copy(backsPos);
+    choreLook.copy(backsLook);
+    choreUp.copy(backsUp);
+    choreHead.copy(openFwd);
+    choreFocus = camera.position.distanceTo(choreLook);
+    choreOn = true;
+    if (scan < OPEN.scan) return;
+    // the bee on the ground nearest where it looks takes off, and the camera goes with it
+    const best = nearestBee(choreLook, onGround); // (onGround: not in a hole, nor on an inner ball)
+    if (best < 0) return endOpening(true);
+    hive!.lift(best);
+    startRide(best, true);
+    openBee = best;
+    riding = true;
+    return;
+  }
+  // with it; slow as it gets out to its round, a while (eased into and out of), then let go
+  ride();
+  if (rider !== openBee || s > 120) return endOpening(true); // (lost: into a hole, or gone)
+  const high = toWorld(hive!.where(openBee, sPos)).length() - R;
+  if (openSlowAt < 0 && hive!.info(openBee).air === 1 && high > R * 0.45) openSlowAt = now;
+  if (openSlowAt < 0) return;
+  const into = now - openSlowAt, env = smooth(THREE.MathUtils.clamp(into / 0.6, 0, 1)) * (1 - smooth(THREE.MathUtils.clamp((into - OPEN.slowFor) / 0.8, 0, 1)));
+  choreSlow = 1 - (1 - OPEN.slow) * env;
+  if (into > OPEN.slowFor + OPEN.after) endOpening(true);
+}
+
+// ---- a moment of order (window.bee.order(), in dev) ------------------------------------------------------------------------------
+// The swarm goes on buzzing and, as if by chance, exactly SNAP_AT seconds after it is asked for it is a figure, for SNAP_HOLD,
 // and goes on. Each bee walks or flies to its place as it would anywhere (the script's hands: groundAt, airAt), setting
 // off only when it must to be there on time; what is left of the way in the last SNAP_TRUE is made up in how it is
 // drawn (snapWeight), so that for the hold the figure is exact; then they are let go from where they are, and the
 // drawing eases back onto them.
 // ?snap=N: N times slower, for a look. Seen from close up it is easy to miss. The ones on the ball stand on the walls
 // of a comb, alveoli, a bee to a wall, along it; the ones in the air on the edges of a prism round the ball (six-sided,
-// three, four: a click each, in turn). Each takes the free place nearest to it, so the order comes out of the swarm.
-const SNAP_SLOW = Number(query.get('snap')) || 1, SNAP_AT = 1.8 * SNAP_SLOW, SNAP_HOLD = 0.2 * SNAP_SLOW, SNAP_OUT = 0.5 * SNAP_SLOW, SNAP_TRUE = 0.35 * SNAP_SLOW;
+// three, four: one each time, in turn). Each takes the free place nearest to it, so the order comes out of the swarm.
+const SNAP_SLOW = Number(query.get('snap')) || 1, SNAP_AT = 5 * SNAP_SLOW, SNAP_HOLD = 0.2 * SNAP_SLOW, SNAP_OUT = 0.5 * SNAP_SLOW, SNAP_TRUE = 0.35 * SNAP_SLOW;
 // (each sets off when it must to be there on time, by how far it has to go: a walker at a centimetre a second, a flyer at
-// ten; until then it goes about as before, so the order does not show before it is due)
-const WALK = 1, FLIGHT = 10;
+// ten; until then it goes about as before, so the order does not show before it is due. It does not turn at once but is
+// drawn to it more and more over SNAP_EASE, so it bends off its way, each at its own time)
+const WALK = 1, FLIGHT = 10, SNAP_EASE = 1.6 * SNAP_SLOW;
 const snapStart = new Float32Array(4096);
 let snapFrom = -1e9, snapKind = 0;
 const snapCell = new Int32Array(4096).fill(-1), snapEdge = new Int32Array(4096).fill(-1);
@@ -2157,7 +3066,7 @@ function nearestFree(bees: number[], places: { p: THREE.Vector3 }[], out: Int32A
     taken[best] = 1;
     out[i] = best;
     const cm = Math.sqrt(bestD) * (unit ? hive!.radius : 1);
-    snapStart[i] = Math.max(0, SNAP_AT - cm / (unit ? WALK : FLIGHT) - 0.3);
+    snapStart[i] = Math.max(0, SNAP_AT - cm / (unit ? WALK : FLIGHT) - SNAP_EASE * 0.6 - 0.3 - Math.random() * 0.6);
   }
 }
 function flashOrder() {
@@ -2187,8 +3096,9 @@ const snapOnGround = (i: number, place: THREE.Vector3, heading: THREE.Vector3) =
   place.copy(combWalls[k].p).addScaledVector(heading, (WALK * snapLate()) / hive!.radius).normalize();
   return true;
 };
-const snapDue = (i: number) => performance.now() / 1000 - snapFrom >= snapStart[i];
-const snapWalkTo = (i: number, place: THREE.Vector3, heading: THREE.Vector3) => snapDue(i) && snapOnGround(i, place, heading);
+/** how much it is drawn to its place: nothing until it must set off, then more and more */
+const snapPull = (i: number) => smooth(THREE.MathUtils.clamp((performance.now() / 1000 - snapFrom - snapStart[i]) / SNAP_EASE, 0, 1));
+const snapWalkTo = (i: number, place: THREE.Vector3, heading: THREE.Vector3) => (snapOnGround(i, place, heading) ? snapPull(i) : 0);
 const snapInAir = (i: number, place: THREE.Vector3, heading: THREE.Vector3) => {
   const k = snapEdge[i];
   if (k < 0) return false;
@@ -2197,7 +3107,7 @@ const snapInAir = (i: number, place: THREE.Vector3, heading: THREE.Vector3) => {
   return true;
 };
 const snapHeading = new THREE.Vector3();
-const snapFlyTo = (i: number, place: THREE.Vector3) => snapDue(i) && snapInAir(i, place, snapHeading);
+const snapFlyTo = (i: number, place: THREE.Vector3) => (snapInAir(i, place, snapHeading) ? snapPull(i) : 0);
 let snapSteering = false;
 /** the moment of order, each frame: steering them there, then letting go; how much of the rest of the way is drawn */
 function snapTick() {
@@ -2215,17 +3125,9 @@ function snapTick() {
   v.airWeight = steer ? 1 : 0;
   v.airLock = steer; // (no one lands or leaves while it is made)
 }
-// a click (not a drag) that falls on the ball
-const clickFrom = { x: 0, y: 0, t: 0 }, clickRay = new THREE.Raycaster(), clickAt = new THREE.Vector2(), clickHit = new THREE.Vector3();
-canvas.addEventListener('pointerdown', (e) => Object.assign(clickFrom, { x: e.clientX, y: e.clientY, t: performance.now() }));
-canvas.addEventListener('pointerup', (e) => {
-  if (!hive || demo || Math.hypot(e.clientX - clickFrom.x, e.clientY - clickFrom.y) > 6 || performance.now() - clickFrom.t > 400) return;
-  const r = canvas.getBoundingClientRect();
-  clickAt.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
-  clickRay.setFromCamera(clickAt, camera);
-  if (!clickRay.ray.intersectSphere(new THREE.Sphere(hive.group.position, hive.radius), clickHit)) return;
-  flashOrder(); // (the camera is left as it is)
-});
+// where a press began (a drag is the camera's, a click a tap: see tap)
+const clickFrom = { x: 0, y: 0 };
+canvas.addEventListener('pointerdown', (e) => Object.assign(clickFrom, { x: e.clientX, y: e.clientY }));
 
 function choreLookAt() {
   if (!choreOn) return;
@@ -2457,7 +3359,7 @@ function title(song: number) {
     return !!place.applyMatrix4(cInv);
   };
   // a lens zoom of 5 per cent across the hold
-  camera.fov = THREE.MathUtils.clamp(Number(query.get('fov')) || 45, FOV[0], FOV[1]) * (1 - 0.05 * smooth(THREE.MathUtils.clamp((song - 328) / 32, 0, 1)));
+  camera.fov = THREE.MathUtils.clamp(Number(query.get('fov')) || 30, FOV[0], FOV[1]) * (1 - 0.05 * smooth(THREE.MathUtils.clamp((song - 328) / 32, 0, 1)));
   camera.updateProjectionMatrix();
 }
 
@@ -3404,7 +4306,27 @@ if (import.meta.env.DEV) {
       },
       /** how many bees are heroes now (the nearest, with hair) */
       heroes: () => heroes.size,
+      field: () => field, // (the field, when made: g)
+      overlaps: () => hive?.overlaps(),
+      lens: () => void (lensClock = lensNext), // (a bee onto the lens now)
+      order: () => hive && !demo && flashOrder(), // (a moment of order, 5 s from now)
+      opening: () => ({ openOn, openFirst, first: hive && openFirst >= 0 ? { ...hive.info(openFirst), at: hive.where(openFirst, new THREE.Vector3()).toArray() } : null }), // (where the opening is)
       hive: () => hive,
+      cam: () => [...camera.position.toArray(), riding ? 1 : 0], // (where the camera is, and whether it rides)
+      shown: () => { // (a bee in the air drawn near the middle of the picture: css px, for a tap)
+        const box = canvas.getBoundingClientRect(), v = new THREE.Vector3();
+        for (let i = 0; i < hive!.count; i++) {
+          if (hive!.lofi(i) || hive!.info(i).air !== 1) continue;
+          toWorld(hive!.where(i, v)).project(camera);
+          const px = (v.x * 0.5 + 0.5) * box.width, py = (0.5 - v.y * 0.5) * box.height;
+          if (Math.hypot(px - box.width / 2, py - box.height / 2) < box.height * 0.4 && tapBee(px, py, box.width, box.height) === i) return [px, py, i];
+        }
+        return null;
+      },
+      tapping: () => ({ scanning, riding, rider, rideUntil }),
+      hovering: () => notes?.hovering() ?? -1, // (the bee the field notes have under the pointer)
+      notesDebug: () => notes?.debug(),
+      riderOff: () => (hive && rider >= 0 ? toWorld(hive.where(rider, new THREE.Vector3())).distanceTo(camera.position) : -1), // (cm from the bee it rides)
       /** how many hairs, how many tufts, in how many meshes */
       hairs: () => {
         const count = (tuft: boolean) =>
