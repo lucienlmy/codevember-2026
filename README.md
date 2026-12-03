@@ -38,7 +38,7 @@ Live: https://ttillberg.github.io/codevember-2026/
 | 27 | Burrow | [View](https://ttillberg.github.io/codevember-2026/27/) | [Code](https://github.com/ttillberg/codevember-2026/tree/main/27) |
 | 28 | Hive | [View](https://ttillberg.github.io/codevember-2026/28/) | [Code](https://github.com/ttillberg/codevember-2026/tree/main/28) |
 | 29 | Portal | [View](https://ttillberg.github.io/codevember-2026/29/) | [Code](https://github.com/ttillberg/codevember-2026/tree/main/29) |
-| 30 | Dissolve | — | — |
+| 30 | Dissolve | [View](https://ttillberg.github.io/codevember-2026/30/) | [Code](https://github.com/ttillberg/codevember-2026/tree/main/30) |
 <!-- days:end -->
 
 ## Working on it
