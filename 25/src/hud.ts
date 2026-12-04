@@ -1,5 +1,6 @@
 // On a phone the desk's controls are a few millimetres across, and a finger hides the one it is on. A tap beside a
-// group of them, or a finger on one, brings that group up again large in the bottom left corner of the page. Not a
+// group of them brings that group up again large in the bottom left corner of the page; a finger that does hit one
+// has what it came for, and nothing comes up. Not a
 // drawing of it: the machine itself, that part of its front seen square on by a second camera and drawn into a
 // corner of the same canvas. So what is pressed and turned there is the dial and the button on the machine, found by
 // the same ray as anywhere else. A tap anywhere else puts it away.
@@ -8,8 +9,9 @@ import * as THREE from 'three/webgpu';
 /** A part of the machine's front, in the world: x from, x to, y from, y to. */
 export type Part = [x0: number, x1: number, y0: number, y1: number];
 
-/** `parts` are what there is to bring up, each by its name; `face` is the z the front is at. */
-export function makeHud(parts: Record<string, Part>, face: number) {
+/** `parts` are what there is to bring up, each by its name; `face` is the z the front is at; `scale` makes it smaller
+ *  than the page would let it be. */
+export function makeHud(parts: Record<string, Part>, face: number, scale = 1) {
   // the line round it is the page's: the picture under it is the canvas's
   const frame = document.createElement('div');
   frame.className = 'hud';
@@ -24,10 +26,10 @@ export function makeHud(parts: Record<string, Part>, face: number) {
     if (!open) return;
     const [x0, x1, y0, y1] = parts[open];
     const wide = (x1 - x0) / (y1 - y0);
-    let w = Math.min(window.innerWidth - 32, 440);
+    let w = Math.min(window.innerWidth - 32, 440) * scale;
     let h = w / wide;
-    const most = window.innerHeight * 0.36;
-    if (h > most) { h = most; w = h * wide; }
+    const high = window.innerHeight * 0.36 * scale;
+    if (h > high) { h = high; w = h * wide; }
     frame.style.width = `${Math.round(w)}px`;
     frame.style.height = `${Math.round(h)}px`;
     // the corner it is in, and the margins a phone wants, are the stylesheet's
